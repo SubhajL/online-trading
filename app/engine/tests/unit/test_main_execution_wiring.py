@@ -246,6 +246,7 @@ class TestMainExecutionWiring:
         main_mod.services.clear()
 
         bus = _StubEventBus()
+        monkeypatch.setenv("SMC_ENABLED", "1")
         monkeypatch.setenv("EXECUTION_MODE", "futures_testnet")
         monkeypatch.setenv("TRADING_SYMBOLS", "BTCUSDT")
         monkeypatch.setenv("LIVE_REST_FALLBACK_ENABLED", "0")
@@ -353,6 +354,7 @@ class TestMainExecutionWiring:
         main_mod.services.clear()
         bus = _StubEventBus()
 
+        monkeypatch.setenv("SMC_ENABLED", "1")
         monkeypatch.setenv("EXECUTION_MODE", "futures_testnet")
         monkeypatch.setenv("TRADING_SYMBOLS", "BTCUSDT")
         monkeypatch.setenv("LIVE_REST_FALLBACK_ENABLED", "0")
