@@ -240,6 +240,12 @@ def _ingest_enabled_from_env() -> bool:
     return value in {"1", "true", "yes", "on"}
 
 
+def _smc_enabled_from_env() -> bool:
+    """Check if legacy SMC pipeline is enabled (quarantined off by default)."""
+    value = os.getenv("SMC_ENABLED", "0").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
 def _signal_emitter_subscriber_enabled_from_env() -> bool:
     """Check if SignalEmitterSubscriber should be enabled.
 
@@ -363,6 +369,13 @@ def load_configuration() -> EngineConfig:
 async def initialize_services(config: EngineConfig) -> None:  # noqa: PLR0915, C901
     """Initialize all services"""
     try:
+        smc_enabled = _smc_enabled_from_env()
+        if _signal_emitter_subscriber_enabled_from_env() and not smc_enabled:
+            raise RuntimeError(  # noqa: TRY301
+                "Refusing to enable SignalEmitterSubscriber while SMC is quarantined "
+                "(SMC_ENABLED=0). Set SMC_ENABLED=1 or disable SIGNAL_EMITTER_SUBSCRIBER_ENABLED.",
+            )
+
         # Initialize event bus
         from .bus import create_event_bus
 
@@ -393,7 +406,11 @@ async def initialize_services(config: EngineConfig) -> None:  # noqa: PLR0915, C
         services["redis"] = redis_adapter
 
         # Publish contract-topic events for BFF/UI via Redis
-        services["contract_publisher"] = ContractPublisher(bus=event_bus, redis=redis_adapter)
+        services["contract_publisher"] = ContractPublisher(
+            bus=event_bus,
+            redis=redis_adapter,
+            smc_enabled=smc_enabled,
+        )
 
         # Initialize router client
         from .core.breaker_config import router_breaker_config_from_env
@@ -593,16 +610,22 @@ async def initialize_services(config: EngineConfig) -> None:  # noqa: PLR0915, C
         feature_service = FeatureService(db_adapter=db_adapter)
         services["features"] = feature_service
 
-        # Initialize SMC engine (single source of truth for SMC)
-        services["smc"] = SMCEngine(db_adapter=db_adapter)
+        if smc_enabled:
+            # Initialize SMC engine (single source of truth for SMC)
+            services["smc"] = SMCEngine(db_adapter=db_adapter)
 
-        # Wire conservative pipeline: retest -> decision publisher
-        services["retest_engine"] = RetestEngine(config={"retest": {}})
-        services["decision_publisher"] = DecisionPublisher(
-            db_adapter=db_adapter,
-            risk=config.risk_parameters,
-            venue=execution_venue,
-        )
+            # Wire conservative pipeline: retest -> decision publisher
+            services["retest_engine"] = RetestEngine(config={"retest": {}})
+            services["decision_publisher"] = DecisionPublisher(
+                db_adapter=db_adapter,
+                risk=config.risk_parameters,
+                venue=execution_venue,
+            )
+        else:
+            logger.info(
+                "SMC pipeline quarantined (SMC_ENABLED=0) - skipping SMCEngine, "
+                "RetestEngine, and DecisionPublisher",
+            )
 
         # Initialize equity sampler for paper trading mode
         # This keeps DecisionPublisher's risk snapshot from rejecting decisions
@@ -763,15 +786,18 @@ async def start_services() -> None:
         else:
             logger.info("Skipped ingest start (INGEST_ENABLED=0)")
         await services["features"].start()
-        await services["smc"].start()
-        await services["retest_engine"].start()
+        if "smc" in services:
+            await services["smc"].start()
+        if "retest_engine" in services:
+            await services["retest_engine"].start()
 
         # Start equity sampler BEFORE decision publisher to ensure fresh samples
         if "equity_sampler" in services:
             await services["equity_sampler"].start()
             logger.info("Started equity_sampler")
 
-        await services["decision_publisher"].start()
+        if "decision_publisher" in services:
+            await services["decision_publisher"].start()
 
         if "trend_daily_poller" in services:
             await services["trend_daily_poller"].start()

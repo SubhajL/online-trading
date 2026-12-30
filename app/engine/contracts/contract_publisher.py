@@ -125,9 +125,16 @@ def order_placed_event_to_order_update_payload(event: OrderPlacedEvent) -> dict[
 class ContractPublisher:
     """Publishes contract-topic payloads to Redis for BFF/UI consumption."""
 
-    def __init__(self, *, bus: _EventBus, redis: _RedisPublisher) -> None:
+    def __init__(
+        self,
+        *,
+        bus: _EventBus,
+        redis: _RedisPublisher,
+        smc_enabled: bool = True,
+    ) -> None:
         self._bus = bus
         self._redis = redis
+        self._smc_enabled = smc_enabled
         self._subs: list[str] = []
 
     async def start(self) -> None:
@@ -151,14 +158,15 @@ class ContractPublisher:
                 priority=1,
             ),
         )
-        self._subs.append(
-            await self._bus.subscribe(
-                subscriber_id="contract-publisher:signals",
-                handler=self.on_retest_signal,
-                event_types=[EventType.RETEST_SIGNAL],
-                priority=1,
-            ),
-        )
+        if self._smc_enabled:
+            self._subs.append(
+                await self._bus.subscribe(
+                    subscriber_id="contract-publisher:signals",
+                    handler=self.on_retest_signal,
+                    event_types=[EventType.RETEST_SIGNAL],
+                    priority=1,
+                ),
+            )
         self._subs.append(
             await self._bus.subscribe(
                 subscriber_id="contract-publisher:decisions",
@@ -183,24 +191,29 @@ class ContractPublisher:
                 priority=1,
             ),
         )
-        self._subs.append(
-            await self._bus.subscribe(
-                subscriber_id="contract-publisher:smc-events",
-                handler=self.on_smc_event,
-                event_types=[EventType.SMC_EVENT],
-                priority=1,
-            ),
-        )
-        self._subs.append(
-            await self._bus.subscribe(
-                subscriber_id="contract-publisher:zones",
-                handler=self.on_zone_event,
-                event_types=[EventType.ZONE_UPDATE],
-                priority=1,
-            ),
-        )
+        if self._smc_enabled:
+            self._subs.append(
+                await self._bus.subscribe(
+                    subscriber_id="contract-publisher:smc-events",
+                    handler=self.on_smc_event,
+                    event_types=[EventType.SMC_EVENT],
+                    priority=1,
+                ),
+            )
+            self._subs.append(
+                await self._bus.subscribe(
+                    subscriber_id="contract-publisher:zones",
+                    handler=self.on_zone_event,
+                    event_types=[EventType.ZONE_UPDATE],
+                    priority=1,
+                ),
+            )
 
-        logger.info("ContractPublisher started (subscribed=%s)", len(self._subs))
+        logger.info(
+            "ContractPublisher started (subscribed=%s, smc_enabled=%s)",
+            len(self._subs),
+            self._smc_enabled,
+        )
 
     async def stop(self) -> None:
         for sub_id in self._subs:

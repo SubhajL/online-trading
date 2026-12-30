@@ -610,3 +610,38 @@ async def test_telegram_success_does_not_mask_contract_publisher_failure() -> No
         await subscriber.stop()
         await publisher.stop()
         await bus.stop()
+
+
+@pytest.mark.asyncio
+async def test_contract_publisher_skips_smc_subs_when_disabled() -> None:
+    redis = AsyncMock()
+    bus = _FakeBus()
+    publisher = ContractPublisher(bus=bus, redis=redis, smc_enabled=False)
+
+    await publisher.start()
+
+    subscribed_ids = [call.kwargs["subscriber_id"] for call in bus.subscribe.await_args_list]
+    subscribed_event_types = [
+        et for call in bus.subscribe.await_args_list for et in (call.kwargs["event_types"] or [])
+    ]
+
+    assert "contract-publisher:smc-events" not in subscribed_ids
+    assert "contract-publisher:zones" not in subscribed_ids
+    assert "contract-publisher:signals" not in subscribed_ids
+    assert EventType.SMC_EVENT not in subscribed_event_types
+    assert EventType.ZONE_UPDATE not in subscribed_event_types
+    assert EventType.RETEST_SIGNAL not in subscribed_event_types
+
+    assert EventType.CANDLE_UPDATE in subscribed_event_types
+    assert EventType.FEATURES_CALCULATED in subscribed_event_types
+    assert EventType.TRADING_DECISION in subscribed_event_types
+    assert EventType.ORDER_UPDATE in subscribed_event_types
+    assert EventType.ORDER_PLACED in subscribed_event_types
+
+    await publisher.on_order_placed(
+        _make_order_placed_event(datetime(2025, 1, 1, 0, 15, tzinfo=UTC))
+    )
+    redis.publish.assert_awaited_once()
+    channel, payload = redis.publish.await_args.args
+    assert channel == "engine:order_update.v1"
+    assert payload["client_order_id"] == "cid-entry"
