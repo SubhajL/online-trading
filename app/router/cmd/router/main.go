@@ -232,11 +232,35 @@ func main() {
 	orderManager.SetEmergencyConfig(emergencyConfig)
 	orderManager.RequireDurableStore()
 	var executionControl *storage.PostgresExecutionControl
+	var singleOrderRepo *storage.SingleOrderRepo
+	var singleOrderRecovery *orders.SingleOrderRecoveryWorker
 	if dbPool != nil {
 		orderManager.SetBracketStore(storage.NewBracketRepo(dbPool))
 		executionControl = storage.NewPostgresExecutionControl(dbPool)
 		orderManager.SetExecutionGate(executionControl)
-		logger.Info().Msg("Durable bracket reservations enabled")
+		singleOrderRepo = storage.NewSingleOrderRepo(dbPool)
+		orderManager.SetSingleOrderStore(singleOrderRepo)
+		if spotTradeProcessor != nil && orderUpdateOutbox != nil {
+			singleOrderCompleter := api.NewPostgresSingleOrderCompleter(
+				dbPool,
+				storage.NewOrderRepo(),
+				spotTradeProcessor,
+				singleOrderRepo,
+				orderUpdateOutbox,
+				logger.With().Str("component", "single_order_completer").Logger(),
+			)
+			orderManager.SetSingleOrderCompleter(singleOrderCompleter)
+			if spotClient != nil {
+				singleOrderRecovery = orders.NewSingleOrderRecoveryWorker(
+					singleOrderRepo,
+					spotClient,
+					singleOrderCompleter,
+					5*time.Second,
+					logger.With().Str("component", "single_order_recovery").Logger(),
+				)
+			}
+		}
+		logger.Info().Msg("Durable bracket and single-order reservations enabled")
 	}
 	if legArmer != nil {
 		// Deferring legs is only safe when an armer exists to place them
@@ -345,6 +369,23 @@ func main() {
 		handlers.SetReady(false)
 		go func() {
 			defer handlers.SetReady(true)
+			if singleOrderRecovery != nil {
+				sweepCtx, cancelSweep := context.WithTimeout(context.Background(), time.Minute)
+				sweepSummary, sweepErr := singleOrderRecovery.SweepOnce(sweepCtx)
+				cancelSweep()
+				if sweepErr != nil {
+					logger.Error().Err(sweepErr).Msg("Startup single-order recovery sweep failed")
+				} else if sweepSummary.Swept > 0 {
+					logger.Info().
+						Int("swept", sweepSummary.Swept).
+						Int("completed", sweepSummary.Completed).
+						Int("rejected", sweepSummary.Rejected).
+						Int("pending", sweepSummary.Pending).
+						Int("errors", sweepSummary.Errors).
+						Msg("Startup single-order recovery sweep complete")
+				}
+				singleOrderRecovery.Start(context.Background())
+			}
 			const maxAttempts = 3
 			for attempt := 1; attempt <= maxAttempts; attempt++ {
 				reconcileCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -382,6 +423,7 @@ func main() {
 
 	// Register routes
 	mux.HandleFunc("/place_bracket", handlers.PlaceBracketHandler)
+	mux.HandleFunc("/place_order", handlers.PlaceOrderHandler)
 	mux.HandleFunc("/cancel", handlers.CancelHandler)
 	mux.HandleFunc("/close_all", handlers.CloseAllHandler)
 	mux.HandleFunc("/cancel_open_orders", handlers.CancelOpenOrdersHandler)
@@ -392,6 +434,15 @@ func main() {
 	mux.HandleFunc(
 		"/internal/equity",
 		api.NewEquityHandler(equityProvider, logger.With().Str("component", "equity").Logger()),
+	)
+	executionEnv := "mainnet"
+	if cfg.Binance.Testnet {
+		executionEnv = "testnet"
+	}
+	spotPortfolioProvider := api.NewBinanceSpotPortfolioProvider(spotClient, executionEnv)
+	mux.HandleFunc(
+		"/internal/spot-portfolio",
+		api.NewSpotPortfolioHandler(spotPortfolioProvider, logger.With().Str("component", "spot_portfolio").Logger()),
 	)
 	if dbPool != nil {
 		mux.HandleFunc("/stats", api.NewStatsHandler(api.NewPostgresStatsProvider(dbPool), logger))
@@ -435,6 +486,15 @@ func main() {
 					dead,
 					oldest,
 				)
+			}
+			if singleOrderRepo != nil {
+				unsafe, pendingCount, checkErr := orders.CheckPendingSingleOrders(resumeCtx, singleOrderRepo)
+				if checkErr != nil {
+					return fmt.Errorf("single-order recovery check unavailable: %w", checkErr)
+				}
+				if unsafe {
+					return fmt.Errorf("single-order recovery unsafe: pending_reservations=%d", pendingCount)
+				}
 			}
 			return nil
 		}
@@ -498,6 +558,9 @@ func main() {
 		}
 		if spotReconciler != nil {
 			spotReconciler.Stop()
+		}
+		if singleOrderRecovery != nil {
+			singleOrderRecovery.Stop()
 		}
 		if outboxCancel != nil {
 			outboxCancel()

@@ -35,10 +35,12 @@ type Manager struct {
 	spotReconciler spotOrderTracker
 
 	// Durable reservation store; nil keeps in-memory-only idempotency
-	bracketStore        BracketStore
-	requireDurableStore bool
-	executionGate       ExecutionGate
-	emergencyConfig     EmergencyConfig
+	bracketStore         BracketStore
+	singleOrderStore     SingleOrderStore
+	singleOrderCompleter SingleOrderCompleter
+	requireDurableStore  bool
+	executionGate        ExecutionGate
+	emergencyConfig      EmergencyConfig
 
 	// Defer TP/SL placement until the entry fills (requires the bracket
 	// store: planned legs must survive a crash)
@@ -71,6 +73,16 @@ type ExecutionGate interface {
 // SetBracketStore installs the durable reservation store.
 func (m *Manager) SetBracketStore(store BracketStore) {
 	m.bracketStore = store
+}
+
+// SetSingleOrderStore installs the durable single-order reservation store.
+func (m *Manager) SetSingleOrderStore(store SingleOrderStore) {
+	m.singleOrderStore = store
+}
+
+// SetSingleOrderCompleter installs the atomic single-order ledger/outbox completer.
+func (m *Manager) SetSingleOrderCompleter(completer SingleOrderCompleter) {
+	m.singleOrderCompleter = completer
 }
 
 func (m *Manager) RequireDurableStore() {

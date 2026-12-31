@@ -17,6 +17,7 @@ type SpotOrderRequest struct {
 	StopPrice        decimal.Decimal `json:"stopPrice,omitempty"`
 	QuoteOrderQty    decimal.Decimal `json:"quoteOrderQty,omitempty"`
 	NewClientOrderID string          `json:"newClientOrderId,omitempty"`
+	NewOrderRespType string          `json:"newOrderRespType,omitempty"`
 }
 
 // FuturesOrderRequest represents a futures order placement request

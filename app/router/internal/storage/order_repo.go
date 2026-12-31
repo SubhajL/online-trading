@@ -4,12 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/shopspring/decimal"
 )
+
+// NormalizeOrderStatusForDB normalizes exchange order statuses to values allowed
+// by the orders.status SQL CHECK constraint (e.g. EXPIRED_IN_MATCH -> EXPIRED).
+func NormalizeOrderStatusForDB(status string) string {
+	normalized := strings.ToUpper(strings.TrimSpace(status))
+	if normalized == "EXPIRED_IN_MATCH" {
+		return "EXPIRED"
+	}
+	return normalized
+}
 
 type OrderIntent struct {
 	Venue         string
@@ -30,8 +41,25 @@ type OrderIntent struct {
 	Zone           map[string]any
 
 	// Execution quality timing fields
+	DecisionID    *uuid.UUID      // Trading decision UUID for correlation
 	DecisionTs    *time.Time      // Timestamp when trading decision was made
 	ExpectedPrice decimal.Decimal // Expected fill price from decision
+}
+
+type OrderSummary struct {
+	OrderID          uuid.UUID
+	Venue            string
+	Symbol           string
+	ClientOrderID    string
+	Side             string
+	Type             string
+	Status           string
+	Quantity         decimal.Decimal
+	FilledQuantity   decimal.Decimal
+	AverageFillPrice decimal.Decimal
+	ExchangeOrderID  string
+	LastUpdateTime   *time.Time
+	DecisionID       *uuid.UUID
 }
 
 type OrderRecord struct {
@@ -93,60 +121,121 @@ func (r *OrderRepo) UpsertOrderIntent(ctx context.Context, tx pgx.Tx, intent Ord
 		zoneValue = string(zoneJSON)
 	}
 
+	if intent.TimeInForce == "" {
+		intent.TimeInForce = "GTC"
+	}
+
 	// Set router_received_ts to now() for execution quality tracking
 	routerReceivedTs := time.Now()
 
-	row := tx.QueryRow(
-		ctx,
-		`INSERT INTO orders (
-			client_order_id, venue, symbol, side, type, quantity, price, stop_price, time_in_force,
-			status, filled_quantity, created_at, reduce_only, close_position,
-			requested_price, signal_id, timeframe, zone,
-			decision_ts, expected_price, router_received_ts
-		) VALUES (
-			$1,$2,$3,$4,$5,$6, NULLIF($7,0), NULLIF($8,0), $9,
-			'NEW', 0, now(), $10, $11,
-			NULLIF($12,0), NULLIF($13,''), NULLIF($14,''), NULLIF($15,'')::jsonb,
-			$16, NULLIF($17,0), $18
+	var row pgx.Row
+	if intent.DecisionID != nil {
+		row = tx.QueryRow(
+			ctx,
+			`INSERT INTO orders (
+				client_order_id, venue, symbol, side, type, quantity, price, stop_price, time_in_force,
+				status, filled_quantity, created_at, reduce_only, close_position,
+				requested_price, signal_id, timeframe, zone,
+				decision_id, decision_ts, expected_price, router_received_ts
+			) VALUES (
+				$1,$2,$3,$4,$5,$6, NULLIF($7::numeric,0), NULLIF($8::numeric,0), $9,
+				'NEW', 0, now(), $10, $11,
+				NULLIF($12::numeric,0), NULLIF($13,''), NULLIF($14,''), NULLIF($15,'')::jsonb,
+				$16, $17, NULLIF($18::numeric,0), $19
+			)
+			ON CONFLICT (venue, client_order_id)
+			DO UPDATE SET
+				symbol = EXCLUDED.symbol,
+				side = EXCLUDED.side,
+				type = EXCLUDED.type,
+				quantity = EXCLUDED.quantity,
+				price = EXCLUDED.price,
+				stop_price = EXCLUDED.stop_price,
+				time_in_force = EXCLUDED.time_in_force,
+				reduce_only = EXCLUDED.reduce_only,
+				close_position = EXCLUDED.close_position,
+				requested_price = EXCLUDED.requested_price,
+				signal_id = EXCLUDED.signal_id,
+				timeframe = EXCLUDED.timeframe,
+				zone = EXCLUDED.zone,
+				decision_id = COALESCE(orders.decision_id, EXCLUDED.decision_id),
+				decision_ts = COALESCE(orders.decision_ts, EXCLUDED.decision_ts),
+				expected_price = COALESCE(orders.expected_price, EXCLUDED.expected_price),
+				router_received_ts = COALESCE(orders.router_received_ts, EXCLUDED.router_received_ts)
+			RETURNING order_id`,
+			intent.ClientOrderID,
+			intent.Venue,
+			intent.Symbol,
+			intent.Side,
+			intent.Type,
+			intent.Quantity,
+			intent.Price,
+			intent.StopPrice,
+			intent.TimeInForce,
+			intent.ReduceOnly,
+			intent.ClosePosition,
+			intent.RequestedPrice,
+			intent.SignalID,
+			intent.Timeframe,
+			zoneValue,
+			intent.DecisionID,
+			intent.DecisionTs,
+			intent.ExpectedPrice,
+			routerReceivedTs,
 		)
-		ON CONFLICT (venue, client_order_id)
-		DO UPDATE SET
-			symbol = EXCLUDED.symbol,
-			side = EXCLUDED.side,
-			type = EXCLUDED.type,
-			quantity = EXCLUDED.quantity,
-			price = EXCLUDED.price,
-			stop_price = EXCLUDED.stop_price,
-			time_in_force = EXCLUDED.time_in_force,
-			reduce_only = EXCLUDED.reduce_only,
-			close_position = EXCLUDED.close_position,
-			requested_price = EXCLUDED.requested_price,
-			signal_id = EXCLUDED.signal_id,
-			timeframe = EXCLUDED.timeframe,
-			zone = EXCLUDED.zone,
-			decision_ts = COALESCE(orders.decision_ts, EXCLUDED.decision_ts),
-			expected_price = COALESCE(orders.expected_price, EXCLUDED.expected_price),
-			router_received_ts = COALESCE(orders.router_received_ts, EXCLUDED.router_received_ts)
-		RETURNING order_id`,
-		intent.ClientOrderID,
-		intent.Venue,
-		intent.Symbol,
-		intent.Side,
-		intent.Type,
-		intent.Quantity,
-		intent.Price,
-		intent.StopPrice,
-		intent.TimeInForce,
-		intent.ReduceOnly,
-		intent.ClosePosition,
-		intent.RequestedPrice,
-		intent.SignalID,
-		intent.Timeframe,
-		zoneValue,
-		intent.DecisionTs,
-		intent.ExpectedPrice,
-		routerReceivedTs,
-	)
+	} else {
+		row = tx.QueryRow(
+			ctx,
+			`INSERT INTO orders (
+				client_order_id, venue, symbol, side, type, quantity, price, stop_price, time_in_force,
+				status, filled_quantity, created_at, reduce_only, close_position,
+				requested_price, signal_id, timeframe, zone,
+				decision_ts, expected_price, router_received_ts
+			) VALUES (
+				$1,$2,$3,$4,$5,$6, NULLIF($7::numeric,0), NULLIF($8::numeric,0), $9,
+				'NEW', 0, now(), $10, $11,
+				NULLIF($12::numeric,0), NULLIF($13,''), NULLIF($14,''), NULLIF($15,'')::jsonb,
+				$16, NULLIF($17::numeric,0), $18
+			)
+			ON CONFLICT (venue, client_order_id)
+			DO UPDATE SET
+				symbol = EXCLUDED.symbol,
+				side = EXCLUDED.side,
+				type = EXCLUDED.type,
+				quantity = EXCLUDED.quantity,
+				price = EXCLUDED.price,
+				stop_price = EXCLUDED.stop_price,
+				time_in_force = EXCLUDED.time_in_force,
+				reduce_only = EXCLUDED.reduce_only,
+				close_position = EXCLUDED.close_position,
+				requested_price = EXCLUDED.requested_price,
+				signal_id = EXCLUDED.signal_id,
+				timeframe = EXCLUDED.timeframe,
+				zone = EXCLUDED.zone,
+				decision_ts = COALESCE(orders.decision_ts, EXCLUDED.decision_ts),
+				expected_price = COALESCE(orders.expected_price, EXCLUDED.expected_price),
+				router_received_ts = COALESCE(orders.router_received_ts, EXCLUDED.router_received_ts)
+			RETURNING order_id`,
+			intent.ClientOrderID,
+			intent.Venue,
+			intent.Symbol,
+			intent.Side,
+			intent.Type,
+			intent.Quantity,
+			intent.Price,
+			intent.StopPrice,
+			intent.TimeInForce,
+			intent.ReduceOnly,
+			intent.ClosePosition,
+			intent.RequestedPrice,
+			intent.SignalID,
+			intent.Timeframe,
+			zoneValue,
+			intent.DecisionTs,
+			intent.ExpectedPrice,
+			routerReceivedTs,
+		)
+	}
 
 	var orderID uuid.UUID
 	if err := row.Scan(&orderID); err != nil {
@@ -201,6 +290,55 @@ func (r *OrderRepo) GetByClientOrderID(
 	return &rec, true, nil
 }
 
+func (r *OrderRepo) GetSummaryByClientOrderID(
+	ctx context.Context,
+	tx pgx.Tx,
+	venue string,
+	clientOrderID string,
+) (*OrderSummary, bool, error) {
+	if venue == "" {
+		return nil, false, fmt.Errorf("venue is required")
+	}
+	if clientOrderID == "" {
+		return nil, false, fmt.Errorf("client_order_id is required")
+	}
+
+	row := tx.QueryRow(
+		ctx,
+		`SELECT order_id, venue, symbol, client_order_id, side, type, status,
+		        quantity, filled_quantity, COALESCE(average_fill_price, 0),
+		        COALESCE(exchange_order_id, ''), last_update_time, decision_id
+		   FROM orders
+		  WHERE venue = $1 AND client_order_id = $2`,
+		venue,
+		clientOrderID,
+	)
+
+	var summary OrderSummary
+	if err := row.Scan(
+		&summary.OrderID,
+		&summary.Venue,
+		&summary.Symbol,
+		&summary.ClientOrderID,
+		&summary.Side,
+		&summary.Type,
+		&summary.Status,
+		&summary.Quantity,
+		&summary.FilledQuantity,
+		&summary.AverageFillPrice,
+		&summary.ExchangeOrderID,
+		&summary.LastUpdateTime,
+		&summary.DecisionID,
+	); err != nil {
+		if err == pgx.ErrNoRows {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("select order summary: %w", err)
+	}
+
+	return &summary, true, nil
+}
+
 type OrderFillUpdate struct {
 	Status           string
 	FilledQuantity   decimal.Decimal
@@ -228,6 +366,7 @@ func (r *OrderRepo) ApplyFillUpdate(
 	if update.Status == "" {
 		return nil, false, fmt.Errorf("status is required")
 	}
+	normalizedStatus := NormalizeOrderStatusForDB(update.Status)
 	if update.FilledQuantity.LessThan(decimal.Zero) {
 		return nil, false, fmt.Errorf("filled_quantity must be non-negative")
 	}
@@ -237,7 +376,7 @@ func (r *OrderRepo) ApplyFillUpdate(
 		`UPDATE orders
 		    SET status = $1,
 		        filled_quantity = $2,
-		        average_fill_price = NULLIF($3, 0),
+		        average_fill_price = NULLIF($3::numeric, 0),
 		        exchange_order_id = NULLIF($4, ''),
 		        last_update_time = $5,
 		        first_fill_ts = CASE
@@ -248,12 +387,12 @@ func (r *OrderRepo) ApplyFillUpdate(
 		        END,
 		        total_commission = COALESCE(total_commission, 0) + $6,
 		        commission = COALESCE(total_commission, 0) + $6,
-		        commission_asset = NULLIF($7, ''),
+		        commission_asset = COALESCE(NULLIF($7, ''), orders.commission_asset),
 		        total_slippage = COALESCE(total_slippage, 0) + $8
 		  WHERE venue = $9 AND client_order_id = $10
 		  RETURNING order_id, venue, symbol, client_order_id, side, reduce_only, close_position,
 		            COALESCE(requested_price, 0), COALESCE(total_commission, 0), COALESCE(total_slippage, 0)`,
-		update.Status,
+		normalizedStatus,
 		update.FilledQuantity,
 		update.AverageFillPrice,
 		update.ExchangeOrderID,

@@ -31,6 +31,12 @@ func (e *BinanceError) IsRetryable() bool {
 	return retryableCodes[e.Code]
 }
 
+// IsAmbiguous reports whether Binance returned an execution-status-unknown error
+// (e.g. -1006 unexpected response / execution status unknown, -1007 timeout).
+func (e *BinanceError) IsAmbiguous() bool {
+	return e.Code == -1006 || e.Code == -1007
+}
+
 // IsAuthError checks if this is an authentication error
 func (e *BinanceError) IsAuthError() bool {
 	authCodes := map[int]bool{
@@ -96,6 +102,16 @@ func ParseAPIError(resp *http.Response) error {
 // have executed on the exchange before the failure. Callers must resolve by
 // querying the order (GetOrderByClientID) rather than re-submitting.
 var ErrAmbiguousSubmit = errors.New("ambiguous order submit")
+
+// IsAmbiguousBinanceError reports whether err is a Binance error whose execution
+// outcome is unknown on the exchange (such as -1007 TIMEOUT).
+func IsAmbiguousBinanceError(err error) bool {
+	var binanceErr *BinanceError
+	if !errors.As(err, &binanceErr) {
+		return false
+	}
+	return binanceErr.IsAmbiguous()
+}
 
 // IsDuplicateClientOrderID reports whether the error is Binance rejecting a
 // reused newClientOrderId, which means the original submit succeeded.

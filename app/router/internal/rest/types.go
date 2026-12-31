@@ -14,6 +14,7 @@ type OrderRequest struct {
 	StopPrice        decimal.Decimal `json:"stopPrice,omitempty"`   // For stop orders
 	TimeInForce      string          `json:"timeInForce,omitempty"` // GTC, IOC, FOK
 	NewClientOrderID string          `json:"newClientOrderId,omitempty"`
+	NewOrderRespType string          `json:"newOrderRespType,omitempty"` // ACK, RESULT, FULL
 	RecvWindow       int64           `json:"recvWindow,omitempty"`
 }
 
@@ -124,15 +125,19 @@ type Symbol struct {
 // arrive as strings; spot MIN_NOTIONAL/NOTIONAL uses minNotional while
 // futures MIN_NOTIONAL uses notional.
 type RawFilter struct {
-	FilterType  string `json:"filterType"`
-	MinPrice    string `json:"minPrice,omitempty"`
-	MaxPrice    string `json:"maxPrice,omitempty"`
-	TickSize    string `json:"tickSize,omitempty"`
-	MinQty      string `json:"minQty,omitempty"`
-	MaxQty      string `json:"maxQty,omitempty"`
-	StepSize    string `json:"stepSize,omitempty"`
-	MinNotional string `json:"minNotional,omitempty"`
-	Notional    string `json:"notional,omitempty"`
+	FilterType       string `json:"filterType"`
+	MinPrice         string `json:"minPrice,omitempty"`
+	MaxPrice         string `json:"maxPrice,omitempty"`
+	TickSize         string `json:"tickSize,omitempty"`
+	MinQty           string `json:"minQty,omitempty"`
+	MaxQty           string `json:"maxQty,omitempty"`
+	StepSize         string `json:"stepSize,omitempty"`
+	MinNotional      string `json:"minNotional,omitempty"`
+	MaxNotional      string `json:"maxNotional,omitempty"`
+	Notional         string `json:"notional,omitempty"`
+	ApplyToMarket    *bool  `json:"applyToMarket,omitempty"`
+	ApplyMinToMarket *bool  `json:"applyMinToMarket,omitempty"`
+	ApplyMaxToMarket *bool  `json:"applyMaxToMarket,omitempty"`
 }
 
 // FuturesExchangeInfo represents USD-M futures exchange information

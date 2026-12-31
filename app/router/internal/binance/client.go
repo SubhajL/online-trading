@@ -158,9 +158,87 @@ func NewClient(baseURL string, signer *auth.Signer, restClient *rest.Client, log
 	}, nil
 }
 
-// PlaceSpotOrder places a spot order with validation
+// PlaceSpotOrder places a spot order with standard validation (including the
+// legacy 100000 quantity safety cap for callers that do not run full MARKET filters).
 func (c *Client) PlaceSpotOrder(ctx context.Context, order SpotOrderRequest) (*OrderResponse, error) {
-	if err := c.validateSpotOrder(order); err != nil {
+	return c.placeSpotOrderInternal(ctx, order, true)
+}
+
+// ValidatedSpotMarketOrder is an opaque token produced exclusively by
+// (*Client).PrepareValidatedSpotMarketOrder after enforcing exchange
+// MARKET_LOT_SIZE, LOT_SIZE, and NOTIONAL filters. Its unexported fields
+// prevent callers outside package binance from bypassing the legacy 100000
+// quantity cap while ensuring submission performs zero secondary cache lookups
+// after SUBMITTING is claimed.
+type ValidatedSpotMarketOrder struct {
+	order          SpotOrderRequest
+	referencePrice decimal.Decimal
+	client         *Client
+	validated      bool
+}
+
+// Quantity returns the exchange-filter-rounded order quantity.
+func (v ValidatedSpotMarketOrder) Quantity() decimal.Decimal {
+	return v.order.Quantity
+}
+
+// Order returns a copy of the validated SpotOrderRequest.
+func (v ValidatedSpotMarketOrder) Order() SpotOrderRequest {
+	return v.order
+}
+
+// PrepareValidatedSpotMarketOrder validates and rounds a Spot MARKET order against
+// exchange MARKET_LOT_SIZE/LOT_SIZE/NOTIONAL filters BEFORE reservation/submission,
+// returning an opaque ValidatedSpotMarketOrder token for PlaceValidatedSpotMarketOrder.
+func (c *Client) PrepareValidatedSpotMarketOrder(
+	ctx context.Context,
+	order SpotOrderRequest,
+	referencePrice decimal.Decimal,
+) (ValidatedSpotMarketOrder, error) {
+	if c == nil {
+		return ValidatedSpotMarketOrder{}, fmt.Errorf("%w: binance client is nil", ErrExchangeInfoUnavail)
+	}
+	if c.isFutures {
+		return ValidatedSpotMarketOrder{}, fmt.Errorf("%w: spot market order validation is not available on futures client", ErrMarketFilterInvalid)
+	}
+	if order.Type != "MARKET" {
+		return ValidatedSpotMarketOrder{}, fmt.Errorf("%w: PrepareValidatedSpotMarketOrder requires MARKET order type (got %s)", ErrMarketFilterInvalid, order.Type)
+	}
+	rounded, err := c.ValidateAndRoundMarketOrder(ctx, order.Symbol, order.Quantity, referencePrice)
+	if err != nil {
+		return ValidatedSpotMarketOrder{}, err
+	}
+	validatedOrder := order
+	validatedOrder.Quantity = rounded
+	if err := c.validateSpotOrderWithCap(validatedOrder, false); err != nil {
+		return ValidatedSpotMarketOrder{}, fmt.Errorf("%w: %v", ErrMarketFilterInvalid, err)
+	}
+	return ValidatedSpotMarketOrder{
+		order:          validatedOrder,
+		referencePrice: referencePrice,
+		client:         c,
+		validated:      true,
+	}, nil
+}
+
+// PlaceValidatedSpotMarketOrder submits a previously validated Spot MARKET order
+// directly with zero secondary ExchangeInfoCache lookups, permitting large valid
+// quantities (such as DOGE/TRX/XLM > 100000) strictly within exchange limits.
+func (c *Client) PlaceValidatedSpotMarketOrder(
+	ctx context.Context,
+	validated ValidatedSpotMarketOrder,
+) (*OrderResponse, error) {
+	if c == nil {
+		return nil, fmt.Errorf("binance client is nil")
+	}
+	if !validated.validated || validated.client != c {
+		return nil, fmt.Errorf("%w: order was not prepared by this client via PrepareValidatedSpotMarketOrder", ErrMarketFilterInvalid)
+	}
+	return c.placeSpotOrderInternal(ctx, validated.order, false)
+}
+
+func (c *Client) placeSpotOrderInternal(ctx context.Context, order SpotOrderRequest, enforceHardcodedCap bool) (*OrderResponse, error) {
+	if err := c.validateSpotOrderWithCap(order, enforceHardcodedCap); err != nil {
 		c.logger.Error().
 			Err(err).
 			Str("symbol", order.Symbol).
@@ -189,6 +267,7 @@ func (c *Client) PlaceSpotOrder(ctx context.Context, order SpotOrderRequest) (*O
 		StopPrice:        order.StopPrice,
 		TimeInForce:      order.TimeInForce,
 		NewClientOrderID: order.NewClientOrderID,
+		NewOrderRespType: order.NewOrderRespType,
 	}
 
 	// Place order using REST client
@@ -673,6 +752,10 @@ func (c *Client) GetFuturesAccount(ctx context.Context) (*rest.FuturesAccountRes
 // Validation functions
 
 func (c *Client) validateSpotOrder(order SpotOrderRequest) error {
+	return c.validateSpotOrderWithCap(order, true)
+}
+
+func (c *Client) validateSpotOrderWithCap(order SpotOrderRequest, enforceHardcodedCap bool) error {
 	if order.Symbol == "" {
 		return fmt.Errorf("symbol is required")
 	}
@@ -695,10 +778,12 @@ func (c *Client) validateSpotOrder(order SpotOrderRequest) error {
 		return fmt.Errorf("quantity must be positive")
 	}
 
-	// Check for extremely large quantities that would indicate insufficient balance
-	maxQuantity := decimal.RequireFromString("100000")
-	if order.Quantity.GreaterThan(maxQuantity) {
-		return fmt.Errorf("insufficient balance for quantity: %s", order.Quantity.String())
+	// Check for extremely large quantities when not validated against exchange filters.
+	if enforceHardcodedCap {
+		maxQuantity := decimal.RequireFromString("100000")
+		if order.Quantity.GreaterThan(maxQuantity) {
+			return fmt.Errorf("insufficient balance for quantity: %s", order.Quantity.String())
+		}
 	}
 
 	if order.Type == "LIMIT" && order.Price.LessThanOrEqual(decimal.Zero) {
@@ -801,6 +886,17 @@ func (c *Client) ValidateNotional(ctx context.Context, symbol string, price, qua
 		return nil // Skip validation if cache not available
 	}
 	return c.exchangeInfoCache.ValidateNotional(ctx, symbol, price, quantity, c.isFutures)
+}
+
+// ValidateAndRoundMarketOrder validates and floors a Spot MARKET order failing closed if cache is absent.
+func (c *Client) ValidateAndRoundMarketOrder(ctx context.Context, symbol string, quantity, refPrice decimal.Decimal) (decimal.Decimal, error) {
+	if c == nil || c.exchangeInfoCache == nil {
+		return decimal.Zero, fmt.Errorf("%w: exchange info cache not available", ErrExchangeInfoUnavail)
+	}
+	if c.isFutures {
+		return decimal.Zero, fmt.Errorf("%w: spot market order validation is not available on futures client", ErrMarketFilterInvalid)
+	}
+	return c.exchangeInfoCache.ValidateAndRoundMarketOrder(ctx, symbol, quantity, refPrice)
 }
 
 // GetSymbolInfo returns cached exchange trading rules for a symbol.

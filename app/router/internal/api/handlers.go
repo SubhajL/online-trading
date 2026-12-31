@@ -16,6 +16,7 @@ import (
 // OrderManager defines the interface for order management
 type OrderManager interface {
 	PlaceBracketOrder(ctx context.Context, req *orders.PlaceBracketRequest) (*orders.PlaceBracketResponse, error)
+	PlaceOrder(ctx context.Context, req *orders.PlaceOrderRequest) (*orders.PlaceOrderResponse, error)
 	CancelOrder(ctx context.Context, req *orders.CancelRequest) error
 	CloseAllPositions(ctx context.Context, req *orders.CloseAllRequest) error
 	CancelOpenOrders(ctx context.Context, req *orders.CancelOpenOrdersRequest) (*orders.CancelOpenOrdersResponse, error)
@@ -158,6 +159,105 @@ func (h *Handlers) PlaceBracketHandler(w http.ResponseWriter, r *http.Request) {
 		Msg("Bracket order placed successfully")
 
 	h.persistSpotPlacementArtifacts(r.Context(), req, *resp)
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// PlaceOrderHandler handles POST /place_order for bracketless Spot MARKET orders.
+// All durability writes commit atomically inside Manager.PlaceOrder; the handler
+// performs zero secondary financial writes.
+func (h *Handlers) PlaceOrderHandler(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+
+	if r.Method != http.MethodPost {
+		h.logger.Warn().
+			Str("method", r.Method).
+			Str("path", r.URL.Path).
+			Str("remote_addr", r.RemoteAddr).
+			Msg("Invalid method for place_order")
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+
+	var req orders.PlaceOrderRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.logger.Error().
+			Err(err).
+			Str("path", r.URL.Path).
+			Str("remote_addr", r.RemoteAddr).
+			Msg("Failed to decode place_order request body")
+		writeError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+
+	h.logger.Info().
+		Str("client_order_id", req.ClientOrderID).
+		Str("symbol", req.Symbol).
+		Str("side", req.Side).
+		Str("type", req.Type).
+		Str("quantity", req.Quantity.String()).
+		Str("reference_price", req.ReferencePrice.String()).
+		Bool("is_futures", req.IsFutures).
+		Msg("Processing single order request")
+
+	resp, err := h.orderManager.PlaceOrder(r.Context(), &req)
+	if err != nil {
+		h.logger.Error().
+			Err(err).
+			Str("client_order_id", req.ClientOrderID).
+			Str("symbol", req.Symbol).
+			Str("side", req.Side).
+			Dur("duration", time.Since(start)).
+			Msg("Failed to place single order")
+
+		var idempotencyConflict *orders.IdempotencyConflictError
+		if errors.As(err, &idempotencyConflict) {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": err.Error(),
+				"code":  "IDEMPOTENCY_CONFLICT",
+			})
+			return
+		}
+		if errors.Is(err, orders.ErrExecutionHalted) {
+			writeJSON(w, http.StatusLocked, map[string]string{
+				"error": err.Error(),
+				"code":  "EXECUTION_HALTED",
+			})
+			return
+		}
+		var singleDurabilityErr *orders.SingleOrderDurabilityError
+		if errors.As(err, &singleDurabilityErr) {
+			code := singleDurabilityErr.Code
+			if code == "" {
+				code = orders.ErrCodeExecutionDurabilityUnavailable
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": err.Error(),
+				"code":  code,
+			})
+			return
+		}
+		var durabilityErr *orders.ExecutionDurabilityError
+		if errors.As(err, &durabilityErr) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": err.Error(),
+				"code":  orders.ErrCodeExecutionDurabilityUnavailable,
+			})
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	h.logger.Info().
+		Int64("order_id", resp.OrderID).
+		Str("client_order_id", resp.ClientOrderID).
+		Str("symbol", resp.Symbol).
+		Str("side", resp.Side).
+		Str("status", resp.Status).
+		Bool("idempotent_replay", resp.IdempotentReplay).
+		Dur("duration", time.Since(start)).
+		Msg("Single order placed successfully")
 
 	writeJSON(w, http.StatusOK, resp)
 }
