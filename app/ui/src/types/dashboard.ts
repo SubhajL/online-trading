@@ -72,6 +72,103 @@ export type EquityPoint = {
 // Time range for equity curve
 export type EquityTimeRange = '1D' | '1W' | '1M' | 'ALL'
 
+// Track 2 Daily Trend telemetry types
+export type Track2ExecutionMode = 'paper' | 'live'
+
+export type Track2RunStatus =
+  | 'PREPARING'
+  | 'PLANNED'
+  | 'SELLING'
+  | 'BUYING'
+  | 'RECONCILING'
+  | 'COMPLETED'
+  | 'STALE_FAIL_CLOSED'
+  | 'FAILED'
+
+export type Track2BarrierStatus = 'COMPLETE' | 'STALE_FAIL_CLOSED' | 'ERROR'
+
+export type Track2SymbolHealthStatus = 'HEALTHY' | 'FORCE_EXIT_TRADABLE' | 'NON_TRADABLE_STRANDED'
+
+export type Track2WeightAction = 'BUY' | 'SELL' | 'HOLD' | 'EXIT' | 'BLOCKED' | 'STRANDED'
+
+export type Track2EnvelopeStatus = 'OK' | 'EMPTY' | 'UNAVAILABLE'
+
+export type Track2WaterfallSummary = {
+  windowDays: number
+  sampleCount: number
+  avgTrendPct: number
+  avgCarryPct: number
+  avgCashPct: number
+  latestTrendPct: number
+  latestCarryPct: number
+  latestCashPct: number
+}
+
+export type Track2WeightRow = {
+  weightId: string
+  symbol: string
+  isCore: boolean
+  isSelectedTop15: boolean
+  avg30dQuoteVolUsd: number | null
+  liquidityRank: number | null
+  trendScore: number
+  effectiveVol: number | null
+  rawTargetWeight: number
+  bufferedTargetWeight: number
+  riskAdjustedTargetWeight: number
+  preTradeWeight: number
+  postTradeWeight: number
+  heldQty: number
+  markPrice: number | null
+  healthStatus: Track2SymbolHealthStatus
+  delistingFlag: boolean
+  action: Track2WeightAction
+  statusReason: string | null
+}
+
+export type Track2DashboardSummary = {
+  runId: string
+  rebalanceDate: string
+  executionMode: Track2ExecutionMode
+  portfolioKey: string
+  status: Track2RunStatus
+  configHash: string
+  targetVol: number
+  targetVolLabel: string
+  realizedVol20d: number | null
+  realizedVol60d: number | null
+  equityUsd: number
+  freeCashUsd: number
+  peakEquityUsd: number
+  drawdownPct: number
+  trendGrossWeight: number
+  carryWeight: number
+  cashWeight: number
+  ddHaltActive: boolean
+  barrierStatus: Track2BarrierStatus
+  barrierLagSeconds: number
+  missingSymbols: string[]
+  strandedSymbols: string[]
+  eligibleCount: number
+  selectedCount: number
+  ordersSubmitted: number
+  ordersFailed: number
+  observedAt: string
+  completedAt: string | null
+  waterfall: Track2WaterfallSummary
+  top15Weights: Track2WeightRow[]
+  residualWeights: Track2WeightRow[]
+  weights: Track2WeightRow[]
+}
+
+export type Track2DashboardEnvelope = {
+  status: Track2EnvelopeStatus
+  executionMode: Track2ExecutionMode
+  data: Track2DashboardSummary | null
+  errorCode?: string | null
+  message?: string | null
+}
+
 // Dashboard snapshot (unified response)
 export type DashboardSnapshot = {
   guardStatus: GuardStatusResponse
@@ -83,6 +180,7 @@ export type DashboardSnapshot = {
   kpis: TradingKPIs
   exposure: ExposureSummary
   engineStatus: EngineStatus
+  track2?: Track2DashboardEnvelope
   updatedAt: string
 }
 

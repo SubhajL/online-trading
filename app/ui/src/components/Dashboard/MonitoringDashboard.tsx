@@ -10,6 +10,7 @@ import type {
   EngineStatus,
   EmergencyCloseScope,
   EmergencyCloseResult,
+  Track2DashboardEnvelope,
 } from '@/types/dashboard'
 import { GuardStatusPanel } from './GuardStatusPanel'
 import { ExposurePanel } from './ExposurePanel'
@@ -18,6 +19,7 @@ import { EquityCurve } from './EquityCurve'
 import { PipelineHealth } from './PipelineHealth'
 import { AutoTradingStatus } from './AutoTradingStatus'
 import { EmergencyControls } from './EmergencyControls'
+import { Track2AllocationPanel } from './Track2AllocationPanel'
 import { PositionsList } from '../trading/PositionsList'
 import { AccountBalance } from '../trading/AccountBalance'
 import { TwoToneCard } from '../common/TwoToneCard'
@@ -46,6 +48,9 @@ type MonitoringDashboardProps = {
   engineStatus: EngineStatus | null
   engineStatusLoading?: boolean
   engineStatusError?: string
+  track2?: Track2DashboardEnvelope | null
+  track2Loading?: boolean
+  track2Error?: string
   activeSignals?: number
   onToggleAutoTrading?: (enabled: boolean) => void
   onEmergencyClose: (
@@ -68,6 +73,18 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
   )
 }
 
+function LegacyScopeNote({ testId, children }: { testId: string; children: React.ReactNode }) {
+  return (
+    <p
+      className="flex items-start gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/70 dark:text-slate-300"
+      data-testid={testId}
+    >
+      <MaterialIcon name="info" size="sm" className="shrink-0 text-slate-500 dark:text-slate-400" />
+      <span>{children}</span>
+    </p>
+  )
+}
+
 export function MonitoringDashboard({
   guardStatus,
   guardStatusLoading,
@@ -87,6 +104,9 @@ export function MonitoringDashboard({
   engineStatus,
   engineStatusLoading,
   engineStatusError,
+  track2 = null,
+  track2Loading,
+  track2Error,
   activeSignals,
   onToggleAutoTrading,
   onEmergencyClose,
@@ -104,14 +124,25 @@ export function MonitoringDashboard({
   if (revamp) {
     return (
       <div className={`flex flex-col gap-6 ${className}`} data-testid="monitoring-dashboard">
+        <TwoToneCard
+          title="Track 2 — Daily Trend Allocation"
+          icon={<MaterialIcon name="trending_up" size="md" className="text-primary" />}
+          footer={<IntegrationPill transport="REST" endpoint="/dashboard/snapshot" />}
+        >
+          <Track2AllocationPanel envelope={track2} loading={track2Loading} error={track2Error} />
+        </TwoToneCard>
+
         <div className="grid grid-cols-1 gap-6 md:grid-cols-12">
           <div className="md:col-span-3">
             <TwoToneCard
-              title="Safety & Guards"
+              title="Safety & Guards (Legacy)"
               icon={<MaterialIcon name="shield" size="md" className="text-primary" />}
               footer={<IntegrationPill transport="REST" endpoint="/dashboard/snapshot" />}
             >
               <div className="space-y-4">
+                <LegacyScopeNote testId="legacy-guard-scope-note">
+                  Legacy Engine Guards — Separate from Track 2 DD Halt &amp; 00:00 UTC Barrier
+                </LegacyScopeNote>
                 <BusBar nodes={['API', 'RMS', 'EXEC', 'STL']} activeCount={busActiveCount} />
                 <GuardStatusPanel
                   status={guardStatus}
@@ -172,6 +203,10 @@ export function MonitoringDashboard({
               }
               bodyClassName="space-y-4"
             >
+              <LegacyScopeNote testId="legacy-autotrading-scope-note">
+                Legacy Auto-Trading Switch — Does not control Track 2 scheduler or Go Router
+                execution gate
+              </LegacyScopeNote>
               <AutoTradingStatus
                 status={engineStatus}
                 loading={engineStatusLoading}
@@ -216,11 +251,20 @@ export function MonitoringDashboard({
 
   return (
     <div className={`flex flex-col gap-6 ${className}`} data-testid="monitoring-dashboard">
+      {/* Row 0 — Track 2 Sleeve A Daily Trend Allocation */}
+      <section aria-label="Track 2 Daily Trend Allocation">
+        <SectionLabel>Track 2 — Daily Trend Allocation</SectionLabel>
+        <Track2AllocationPanel envelope={track2} loading={track2Loading} error={track2Error} />
+      </section>
+
       {/* Row 1 — Safety & Guards (Spec §6.1: 3-6-3 columns) */}
       <section aria-label="Safety and Guards">
         <SectionLabel>Safety &amp; Guards</SectionLabel>
         <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
-          <div className="md:col-span-3">
+          <div className="md:col-span-3 space-y-2">
+            <LegacyScopeNote testId="legacy-guard-scope-note">
+              Legacy Engine Guards — Separate from Track 2 DD Halt &amp; 00:00 UTC Barrier
+            </LegacyScopeNote>
             <GuardStatusPanel
               status={guardStatus}
               loading={guardStatusLoading}
@@ -246,6 +290,10 @@ export function MonitoringDashboard({
 
         <aside className="lg:col-span-4 flex flex-col gap-6" aria-label="System Status">
           <SectionLabel>System Status</SectionLabel>
+          <LegacyScopeNote testId="legacy-autotrading-scope-note">
+            Legacy Auto-Trading Switch — Does not control Track 2 scheduler or Go Router execution
+            gate
+          </LegacyScopeNote>
           <AutoTradingStatus
             status={engineStatus}
             loading={engineStatusLoading}
