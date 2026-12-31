@@ -1,3 +1,5 @@
+import { Track2DashboardEnvelopeDto } from './track2-dashboard.dto';
+
 // Engine state types
 export type EngineState = 'ACTIVE' | 'PAUSED' | 'STOPPED';
 
@@ -127,5 +129,6 @@ export class DashboardSnapshotDto {
   engineStatus!: EngineStatusDto;
   pipelineHealth!: PipelineHealthResponseDto;
   equityCurve!: EquityPointDto[];
+  track2!: Track2DashboardEnvelopeDto;
   updatedAt!: string;
 }

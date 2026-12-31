@@ -71,6 +71,9 @@ export default function Home() {
         engineStatus={dashboardData.engineStatus}
         engineStatusLoading={dashboardData.engineStatusLoading}
         engineStatusError={dashboardData.engineStatusError}
+        track2={dashboardData.track2}
+        track2Loading={dashboardData.track2Loading}
+        track2Error={dashboardData.track2Error}
         activeSignals={dashboardData.activeSignals}
         onToggleAutoTrading={dashboardData.onToggleAutoTrading}
         onEmergencyClose={dashboardData.onEmergencyClose}
