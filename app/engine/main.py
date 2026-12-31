@@ -38,6 +38,7 @@ from .models import (
 )
 from .retest.engine import RetestEngine
 from .smc.engine import SMCEngine
+from .track2.wiring import initialize_track2_services
 from .trend_live.wiring import database_dsn, initialize_trend_live_services
 
 # Configure logging
@@ -683,6 +684,18 @@ async def initialize_services(config: EngineConfig) -> None:  # noqa: PLR0915, C
         )
         services.update(trend_live_services)
 
+        # Phase 1A Track 2: 15-symbol Spot daily trend sleeve (default OFF,
+        # paper mode). Fails closed in live mode without explicit authorization.
+        legacy_spot_execution_active = execution_enabled and execution_venue == "SPOT"
+        track2_services = await initialize_track2_services(
+            environ=os.environ,
+            db_adapter=db_adapter,
+            router_client=router_client,
+            correlation_store=services.get("order_update_correlation_store"),
+            legacy_spot_execution_active=legacy_spot_execution_active,
+        )
+        services.update(track2_services)
+
         # Initialize alert subscriber (if Telegram configured)
         telegram_bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
         if telegram_bot_token:
@@ -803,6 +816,10 @@ async def start_services() -> None:
             await services["trend_daily_poller"].start()
             logger.info("Started trend_daily_poller")
 
+        if "track2_scheduler" in services:
+            await services["track2_scheduler"].start()
+            logger.info("Started track2_scheduler")
+
         if "pipeline_health" in services:
             await services["pipeline_health"].start()
             logger.info("Started pipeline_health")
@@ -842,6 +859,13 @@ async def shutdown_services() -> None:  # noqa: C901, PLR0912, PLR0915
                 logger.info("Stopped trend_daily_poller")
             except Exception as e:
                 logger.error(f"Error stopping trend_daily_poller: {e}")
+
+        if "track2_scheduler" in services:
+            try:
+                await services["track2_scheduler"].stop()
+                logger.info("Stopped track2_scheduler")
+            except Exception as e:
+                logger.error(f"Error stopping track2_scheduler: {e}")
 
         if "trend_paper_broker" in services:
             try:
