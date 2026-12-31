@@ -147,6 +147,54 @@ type PlaceBracketResponse struct {
 	SpotExecutionSnapshots []SpotExecutionSnapshot `json:"-"`
 }
 
+// PlaceOrderRequest represents a bracketless single-leg Spot MARKET order request.
+type PlaceOrderRequest struct {
+	ClientOrderID  string          `json:"client_order_id"`
+	Symbol         string          `json:"symbol"`
+	Side           string          `json:"side"`
+	Type           string          `json:"type"`
+	Quantity       decimal.Decimal `json:"quantity"`
+	ReferencePrice decimal.Decimal `json:"reference_price"`
+	IsFutures      bool            `json:"is_futures"`
+	Metadata       map[string]any  `json:"metadata,omitempty"`
+}
+
+// PlaceOrderResponse represents the canonical wire response for POST /place_order.
+type PlaceOrderResponse struct {
+	OrderID          int64           `json:"order_id"`
+	ClientOrderID    string          `json:"client_order_id"`
+	Symbol           string          `json:"symbol"`
+	Side             string          `json:"side"`
+	OrderType        string          `json:"order_type"`
+	Status           string          `json:"status"`
+	Quantity         decimal.Decimal `json:"quantity"`
+	ExecutedQty      decimal.Decimal `json:"executed_qty"`
+	AverageFillPrice decimal.Decimal `json:"average_fill_price"`
+	TransactTime     time.Time       `json:"transact_time"`
+	IdempotentReplay bool            `json:"idempotent_replay"`
+}
+
+// SpotPortfolioAsset represents a single Spot balance entry with optional USDT mark.
+type SpotPortfolioAsset struct {
+	Asset    string           `json:"asset"`
+	Free     decimal.Decimal  `json:"free"`
+	Locked   decimal.Decimal  `json:"locked"`
+	Total    decimal.Decimal  `json:"total"`
+	USDTMark *decimal.Decimal `json:"usdt_mark"`
+	USDValue *decimal.Decimal `json:"usd_value"`
+}
+
+// SpotPortfolioResponse represents the canonical payload for GET /internal/spot-portfolio.
+type SpotPortfolioResponse struct {
+	ExecutionEnv   string               `json:"execution_env"`
+	ObservedAt     time.Time            `json:"observed_at"`
+	CanTrade       bool                 `json:"can_trade"`
+	Balances       []SpotPortfolioAsset `json:"balances"`
+	UnpricedAssets []string             `json:"unpriced_assets"`
+	TotalEquityUSD decimal.Decimal      `json:"total_equity_usd"`
+	AvailableUSDT  decimal.Decimal      `json:"available_usdt"`
+}
+
 // CancelRequest represents a request to cancel an order
 type CancelRequest struct {
 	Symbol        string `json:"symbol"`

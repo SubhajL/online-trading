@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 	"time"
 
@@ -26,21 +27,31 @@ type ExchangeInfoCache struct {
 
 // SymbolInfo contains trading rules for a symbol
 type SymbolInfo struct {
-	Symbol              string
-	BaseAsset           string
-	QuoteAsset          string
-	BaseAssetPrecision  int
-	QuoteAssetPrecision int
-	PricePrecision      int
-	QuantityPrecision   int
-	MinPrice            decimal.Decimal
-	MaxPrice            decimal.Decimal
-	TickSize            decimal.Decimal
-	MinQuantity         decimal.Decimal
-	MaxQuantity         decimal.Decimal
-	StepSize            decimal.Decimal
-	MinNotional         decimal.Decimal
-	IsFutures           bool
+	Symbol                   string
+	BaseAsset                string
+	QuoteAsset               string
+	BaseAssetPrecision       int
+	QuoteAssetPrecision      int
+	PricePrecision           int
+	QuantityPrecision        int
+	MinPrice                 decimal.Decimal
+	MaxPrice                 decimal.Decimal
+	TickSize                 decimal.Decimal
+	MinQuantity              decimal.Decimal
+	MaxQuantity              decimal.Decimal
+	StepSize                 decimal.Decimal
+	MarketMinQty             decimal.Decimal
+	MarketMaxQty             decimal.Decimal
+	MarketStepSize           decimal.Decimal
+	MinNotional              decimal.Decimal
+	MaxNotional              decimal.Decimal
+	ApplyMinNotionalToMarket bool
+	ApplyMaxNotionalToMarket bool
+	HasLotSize               bool
+	HasMarketLotSize         bool
+	HasNotionalFilter        bool
+	FilterParseErr           error
+	IsFutures                bool
 }
 
 // Filter represents a symbol filter from exchange info
@@ -55,11 +66,16 @@ type Filter struct {
 	MinNotional decimal.Decimal `json:"minNotional,omitempty"`
 }
 
-// Rounding-boundary violations are surfaced as errors instead of silently
-// clamping: inflating a quantity to minQty would violate risk sizing.
+// Rounding-boundary and filter-validation errors are surfaced explicitly so
+// callers can distinguish deterministic order rejections from transient outages.
 var (
-	ErrQtyBelowMin = errors.New("quantity below symbol minimum")
-	ErrQtyAboveMax = errors.New("quantity above symbol maximum")
+	ErrQtyBelowMin          = errors.New("quantity below symbol minimum")
+	ErrQtyAboveMax          = errors.New("quantity above symbol maximum")
+	ErrExchangeInfoUnavail  = errors.New("exchange info unavailable")
+	ErrSymbolNotFound       = errors.New("symbol not found")
+	ErrMarketFilterInvalid  = errors.New("market order filter validation failed")
+	ErrNotionalBelowMinimum = errors.New("order notional below minimum")
+	ErrNotionalAboveMaximum = errors.New("order notional exceeds maximum")
 )
 
 // RoundDir selects the tick-rounding direction for trigger-sensitive prices.
@@ -106,7 +122,7 @@ func (e *ExchangeInfoCache) GetSymbolInfo(ctx context.Context, symbol string, is
 	e.cacheMu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("symbol %s not found on %s", symbol, boolToMarket(isFutures))
+		return nil, fmt.Errorf("%w: symbol %s not found on %s", ErrSymbolNotFound, symbol, boolToMarket(isFutures))
 	}
 
 	return info, nil
@@ -222,6 +238,211 @@ func (e *ExchangeInfoCache) ValidateNotional(ctx context.Context, symbol string,
 	return nil
 }
 
+// ValidateAndRoundMarketOrder validates and floors quantity for a Spot MARKET order,
+// failing closed if the cache or required MARKET_LOT_SIZE/LOT_SIZE/NOTIONAL filters
+// are absent or malformed.
+func (e *ExchangeInfoCache) ValidateAndRoundMarketOrder(ctx context.Context, symbol string, quantity, refPrice decimal.Decimal) (decimal.Decimal, error) {
+	if e == nil {
+		return decimal.Zero, fmt.Errorf("%w: exchange info cache not available", ErrExchangeInfoUnavail)
+	}
+	if !quantity.IsPositive() {
+		return decimal.Zero, fmt.Errorf("%w: quantity must be positive", ErrMarketFilterInvalid)
+	}
+	if !refPrice.IsPositive() {
+		return decimal.Zero, fmt.Errorf("%w: reference price must be positive", ErrMarketFilterInvalid)
+	}
+
+	info, err := e.GetSymbolInfo(ctx, symbol, false)
+	if err != nil {
+		if errors.Is(err, ErrSymbolNotFound) {
+			return decimal.Zero, fmt.Errorf("%w: %v", ErrMarketFilterInvalid, err)
+		}
+		return decimal.Zero, fmt.Errorf("%w: %v", ErrExchangeInfoUnavail, err)
+	}
+	if info.FilterParseErr != nil {
+		return decimal.Zero, fmt.Errorf("%w: malformed exchange filters for %s: %v", ErrMarketFilterInvalid, symbol, info.FilterParseErr)
+	}
+	minQty, maxQty, stepSize, hasLot, stepErr := effectiveMarketLotRules(info)
+	if stepErr != nil {
+		return decimal.Zero, fmt.Errorf("%w: invalid lot rules for %s: %v", ErrMarketFilterInvalid, symbol, stepErr)
+	}
+	if !hasLot {
+		return decimal.Zero, fmt.Errorf("%w: missing MARKET_LOT_SIZE/LOT_SIZE filter for %s", ErrMarketFilterInvalid, symbol)
+	}
+	if !maxQty.IsPositive() {
+		return decimal.Zero, fmt.Errorf("%w: missing positive maxQty filter for %s", ErrMarketFilterInvalid, symbol)
+	}
+	if minQty.IsPositive() && minQty.GreaterThan(maxQty) {
+		return decimal.Zero, fmt.Errorf("%w: conflicting minQty %s > maxQty %s for %s", ErrMarketFilterInvalid, minQty, maxQty, symbol)
+	}
+	if !stepSize.IsPositive() && info.QuantityPrecision <= 0 {
+		return decimal.Zero, fmt.Errorf("%w: missing quantity rounding rule for %s", ErrMarketFilterInvalid, symbol)
+	}
+	if !info.HasNotionalFilter {
+		return decimal.Zero, fmt.Errorf("%w: missing NOTIONAL/MIN_NOTIONAL filter for %s", ErrMarketFilterInvalid, symbol)
+	}
+	if info.ApplyMinNotionalToMarket && !info.MinNotional.IsPositive() {
+		return decimal.Zero, fmt.Errorf("%w: missing positive minNotional for %s", ErrMarketFilterInvalid, symbol)
+	}
+	if info.ApplyMaxNotionalToMarket && !info.MaxNotional.IsPositive() {
+		return decimal.Zero, fmt.Errorf("%w: missing positive maxNotional for %s", ErrMarketFilterInvalid, symbol)
+	}
+	if info.ApplyMaxNotionalToMarket && info.MaxNotional.IsPositive() && info.MinNotional.IsPositive() && info.MaxNotional.LessThan(info.MinNotional) {
+		return decimal.Zero, fmt.Errorf("%w: maxNotional %s < minNotional %s for %s", ErrMarketFilterInvalid, info.MaxNotional, info.MinNotional, symbol)
+	}
+
+	rounded := quantity
+	if stepSize.IsPositive() {
+		// Exact arbitrary-precision integer division avoids shopspring/decimal's
+		// default DivisionPrecision=16 rounding up before Floor on >16-digit decimals.
+		steps, _ := quantity.QuoRem(stepSize, 0)
+		rounded = steps.Mul(stepSize)
+	} else if info.QuantityPrecision > 0 {
+		rounded = quantity.Truncate(int32(info.QuantityPrecision))
+	}
+	if rounded.GreaterThan(quantity) {
+		return decimal.Zero, fmt.Errorf("%w: rounded quantity %s exceeds requested quantity %s for %s", ErrMarketFilterInvalid, rounded, quantity, symbol)
+	}
+
+	// Verify exact alignment on both LOT_SIZE and MARKET_LOT_SIZE step grids.
+	if info.HasLotSize && info.StepSize.IsPositive() {
+		if _, rem := rounded.QuoRem(info.StepSize, 0); !rem.IsZero() {
+			return decimal.Zero, fmt.Errorf("%w: rounded quantity %s violates LOT_SIZE step %s for %s", ErrMarketFilterInvalid, rounded, info.StepSize, symbol)
+		}
+	}
+	if info.HasMarketLotSize && info.MarketStepSize.IsPositive() {
+		if _, rem := rounded.QuoRem(info.MarketStepSize, 0); !rem.IsZero() {
+			return decimal.Zero, fmt.Errorf("%w: rounded quantity %s violates MARKET_LOT_SIZE step %s for %s", ErrMarketFilterInvalid, rounded, info.MarketStepSize, symbol)
+		}
+	}
+
+	if !rounded.IsPositive() || (minQty.IsPositive() && rounded.LessThan(minQty)) {
+		return decimal.Zero, fmt.Errorf("%w: %s < %s for %s",
+			ErrQtyBelowMin, rounded, minQty, symbol)
+	}
+	if rounded.GreaterThan(maxQty) {
+		return decimal.Zero, fmt.Errorf("%w: %s > %s for %s",
+			ErrQtyAboveMax, rounded, maxQty, symbol)
+	}
+
+	notional := rounded.Mul(refPrice)
+	if info.ApplyMinNotionalToMarket && notional.LessThan(info.MinNotional) {
+		return decimal.Zero, fmt.Errorf("%w: order notional %s is below minimum %s for %s", ErrNotionalBelowMinimum, notional, info.MinNotional, symbol)
+	}
+	if info.ApplyMaxNotionalToMarket && notional.GreaterThan(info.MaxNotional) {
+		return decimal.Zero, fmt.Errorf("%w: order notional %s exceeds maximum %s for %s", ErrNotionalAboveMaximum, notional, info.MaxNotional, symbol)
+	}
+
+	return rounded, nil
+}
+
+// decimalStepLCM computes the exact least common multiple of two positive decimal
+// step sizes so any multiple of the returned step satisfies both grids simultaneously.
+func decimalStepLCM(a, b decimal.Decimal) (decimal.Decimal, error) {
+	if !a.IsPositive() || !b.IsPositive() {
+		return decimal.Zero, fmt.Errorf("step sizes must be positive: a=%s b=%s", a, b)
+	}
+	if a.Equal(b) {
+		return a, nil
+	}
+
+	normalize := func(d decimal.Decimal) (*big.Int, int32) {
+		coeff := new(big.Int).Set(d.Coefficient())
+		exp := d.Exponent()
+		ten := big.NewInt(10)
+		rem := new(big.Int)
+		for coeff.Sign() > 0 {
+			q, r := new(big.Int).QuoRem(coeff, ten, rem)
+			if r.Sign() != 0 {
+				break
+			}
+			coeff = q
+			exp++
+		}
+		return coeff, exp
+	}
+
+	ma, ea := normalize(a)
+	mb, eb := normalize(b)
+	diff := int64(ea) - int64(eb)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 36 {
+		return decimal.Zero, fmt.Errorf("step size exponent spread too large: a=%s b=%s", a, b)
+	}
+
+	commonExp := ea
+	if eb < commonExp {
+		commonExp = eb
+	}
+
+	scaleUp := func(m *big.Int, shift int32) *big.Int {
+		if shift <= 0 {
+			return m
+		}
+		factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(shift)), nil)
+		return new(big.Int).Mul(m, factor)
+	}
+
+	intA := scaleUp(ma, ea-commonExp)
+	intB := scaleUp(mb, eb-commonExp)
+	g := new(big.Int).GCD(nil, nil, intA, intB)
+	lcmInt := new(big.Int).Mul(new(big.Int).Quo(intA, g), intB)
+	return decimal.NewFromBigInt(lcmInt, commonExp), nil
+}
+
+// effectiveMarketLotRules validates each declared lot filter independently and
+// computes the intersection of applicable LOT_SIZE and MARKET_LOT_SIZE constraints
+// for Spot MARKET orders, using the exact decimal LCM when both step grids are positive.
+func effectiveMarketLotRules(info *SymbolInfo) (minQty, maxQty, stepSize decimal.Decimal, ok bool, err error) {
+	if info == nil || (!info.HasMarketLotSize && !info.HasLotSize) {
+		return decimal.Zero, decimal.Zero, decimal.Zero, false, nil
+	}
+	if info.HasLotSize {
+		if !info.MaxQuantity.IsPositive() {
+			return decimal.Zero, decimal.Zero, decimal.Zero, false, fmt.Errorf("LOT_SIZE requires positive maxQty (got %s)", info.MaxQuantity)
+		}
+		if info.MinQuantity.IsPositive() && info.MinQuantity.GreaterThan(info.MaxQuantity) {
+			return decimal.Zero, decimal.Zero, decimal.Zero, false, fmt.Errorf("LOT_SIZE minQty %s > maxQty %s", info.MinQuantity, info.MaxQuantity)
+		}
+	}
+	if info.HasMarketLotSize {
+		if !info.MarketMaxQty.IsPositive() {
+			return decimal.Zero, decimal.Zero, decimal.Zero, false, fmt.Errorf("MARKET_LOT_SIZE requires positive maxQty (got %s)", info.MarketMaxQty)
+		}
+		if info.MarketMinQty.IsPositive() && info.MarketMinQty.GreaterThan(info.MarketMaxQty) {
+			return decimal.Zero, decimal.Zero, decimal.Zero, false, fmt.Errorf("MARKET_LOT_SIZE minQty %s > maxQty %s", info.MarketMinQty, info.MarketMaxQty)
+		}
+	}
+	if info.HasMarketLotSize && info.HasLotSize {
+		minQty = info.MarketMinQty
+		if info.MinQuantity.GreaterThan(minQty) {
+			minQty = info.MinQuantity
+		}
+		maxQty = info.MarketMaxQty
+		if info.MaxQuantity.LessThan(maxQty) {
+			maxQty = info.MaxQuantity
+		}
+		switch {
+		case info.MarketStepSize.IsPositive() && info.StepSize.IsPositive():
+			stepSize, err = decimalStepLCM(info.StepSize, info.MarketStepSize)
+			if err != nil {
+				return decimal.Zero, decimal.Zero, decimal.Zero, false, err
+			}
+		case info.MarketStepSize.IsPositive():
+			stepSize = info.MarketStepSize
+		default:
+			stepSize = info.StepSize
+		}
+		return minQty, maxQty, stepSize, true, nil
+	}
+	if info.HasMarketLotSize {
+		return info.MarketMinQty, info.MarketMaxQty, info.MarketStepSize, true, nil
+	}
+	return info.MinQuantity, info.MaxQuantity, info.StepSize, true, nil
+}
+
 // refreshCache updates the cache with latest exchange info
 func (e *ExchangeInfoCache) refreshCache(ctx context.Context) error {
 	e.cacheMu.Lock()
@@ -310,42 +531,90 @@ func (e *ExchangeInfoCache) refreshCache(ctx context.Context) error {
 
 // applyRawFilters populates trading rules from exchangeInfo filters.
 func applyRawFilters(info *SymbolInfo, rawFilters []rest.RawFilter) {
-	parse := func(v string) decimal.Decimal {
+	parseNonNegative := func(filterType, field, v string, recordErr bool) decimal.Decimal {
 		if v == "" {
 			return decimal.Zero
 		}
 		d, err := decimal.NewFromString(v)
 		if err != nil {
+			if recordErr && info.FilterParseErr == nil {
+				info.FilterParseErr = fmt.Errorf("%s.%s=%q: %w", filterType, field, v, err)
+			}
+			return decimal.Zero
+		}
+		if d.IsNegative() {
+			if recordErr && info.FilterParseErr == nil {
+				info.FilterParseErr = fmt.Errorf("%s.%s=%q must be non-negative", filterType, field, v)
+			}
 			return decimal.Zero
 		}
 		return d
+	}
+	parseRequiredNonNegative := func(filterType, field, v string) decimal.Decimal {
+		if v == "" {
+			if info.FilterParseErr == nil {
+				info.FilterParseErr = fmt.Errorf("%s.%s is required", filterType, field)
+			}
+			return decimal.Zero
+		}
+		return parseNonNegative(filterType, field, v, true)
 	}
 
 	for _, f := range rawFilters {
 		switch f.FilterType {
 		case "PRICE_FILTER":
-			info.MinPrice = parse(f.MinPrice)
-			info.MaxPrice = parse(f.MaxPrice)
-			info.TickSize = parse(f.TickSize)
+			info.MinPrice = parseNonNegative(f.FilterType, "minPrice", f.MinPrice, false)
+			info.MaxPrice = parseNonNegative(f.FilterType, "maxPrice", f.MaxPrice, false)
+			info.TickSize = parseNonNegative(f.FilterType, "tickSize", f.TickSize, false)
 			if info.PricePrecision == 0 {
 				info.PricePrecision = calculatePrecision(info.TickSize)
 			}
 		case "LOT_SIZE":
-			info.MinQuantity = parse(f.MinQty)
-			info.MaxQuantity = parse(f.MaxQty)
-			info.StepSize = parse(f.StepSize)
+			info.HasLotSize = true
+			info.MinQuantity = parseRequiredNonNegative(f.FilterType, "minQty", f.MinQty)
+			info.MaxQuantity = parseRequiredNonNegative(f.FilterType, "maxQty", f.MaxQty)
+			info.StepSize = parseRequiredNonNegative(f.FilterType, "stepSize", f.StepSize)
 			if info.QuantityPrecision == 0 {
 				info.QuantityPrecision = calculatePrecision(info.StepSize)
 			}
+		case "MARKET_LOT_SIZE":
+			info.HasMarketLotSize = true
+			info.MarketMinQty = parseRequiredNonNegative(f.FilterType, "minQty", f.MinQty)
+			info.MarketMaxQty = parseRequiredNonNegative(f.FilterType, "maxQty", f.MaxQty)
+			info.MarketStepSize = parseRequiredNonNegative(f.FilterType, "stepSize", f.StepSize)
 		case "MIN_NOTIONAL":
+			info.HasNotionalFilter = true
 			// Spot uses minNotional, futures uses notional.
 			if f.MinNotional != "" {
-				info.MinNotional = parse(f.MinNotional)
+				info.MinNotional = parseNonNegative(f.FilterType, "minNotional", f.MinNotional, true)
 			} else {
-				info.MinNotional = parse(f.Notional)
+				info.MinNotional = parseNonNegative(f.FilterType, "notional", f.Notional, true)
+			}
+			if f.ApplyToMarket != nil {
+				info.ApplyMinNotionalToMarket = *f.ApplyToMarket
+			} else {
+				info.ApplyMinNotionalToMarket = true
 			}
 		case "NOTIONAL":
-			info.MinNotional = parse(f.MinNotional)
+			info.HasNotionalFilter = true
+			info.MinNotional = parseNonNegative(f.FilterType, "minNotional", f.MinNotional, true)
+			info.MaxNotional = parseNonNegative(f.FilterType, "maxNotional", f.MaxNotional, true)
+			switch {
+			case f.ApplyMinToMarket != nil:
+				info.ApplyMinNotionalToMarket = *f.ApplyMinToMarket
+			case f.ApplyToMarket != nil:
+				info.ApplyMinNotionalToMarket = *f.ApplyToMarket
+			default:
+				info.ApplyMinNotionalToMarket = true
+			}
+			switch {
+			case f.ApplyMaxToMarket != nil:
+				info.ApplyMaxNotionalToMarket = *f.ApplyMaxToMarket
+			case f.ApplyToMarket != nil:
+				info.ApplyMaxNotionalToMarket = *f.ApplyToMarket
+			default:
+				info.ApplyMaxNotionalToMarket = info.MaxNotional.IsPositive()
+			}
 		}
 	}
 }

@@ -8,10 +8,11 @@ position management, and account operations.
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import logging
+import re
 from types import TracebackType
-from typing import Any
+from typing import Any, overload
 from urllib.parse import urljoin
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -175,6 +176,335 @@ def _parse_bracket_placement(payload: dict[str, Any]) -> BracketPlacementResult:
         errors=tuple(raw_errors),
         legs_pending_trigger=legs_pending_trigger,
         stop_loss_limit_price=stop_loss_limit_price,
+    )
+
+
+_CLIENT_ORDER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9-_]{1,36}$")
+
+
+def _parse_finite_decimal(value: Any, field: str) -> Decimal:
+    if isinstance(value, bool) or value is None or value == "":
+        raise RouterProtocolError(f"Router response has invalid {field}")
+    try:
+        parsed = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise RouterProtocolError(f"Router response has invalid {field}") from exc
+    if not parsed.is_finite():
+        raise RouterProtocolError(f"Router response {field} must be finite")
+    return parsed
+
+
+def _parse_tz_aware_datetime(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise RouterProtocolError(f"Router response missing {field}")
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RouterProtocolError(f"Router response has invalid {field}") from exc
+    if parsed.tzinfo is None:
+        raise RouterProtocolError(f"Router response {field} must include a timezone")
+    return parsed
+
+
+@dataclass(frozen=True)
+class PlaceSpotOrderRequest:
+    client_order_id: str
+    symbol: str
+    side: str
+    quantity: Decimal
+    reference_price: Decimal
+    order_type: str = "MARKET"
+    is_futures: bool = False
+    metadata: dict[str, Any] | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        cid = self.client_order_id.strip()
+        if not _CLIENT_ORDER_ID_PATTERN.match(cid):
+            raise ValueError("client_order_id must match ^[a-zA-Z0-9-_]{1,36}$")
+        symbol = self.symbol.strip().upper()
+        if not symbol:
+            raise ValueError("symbol is required")
+        side = self.side.strip().upper()
+        if side not in {"BUY", "SELL"}:
+            raise ValueError(f"invalid side: {self.side}")
+        order_type = self.order_type.strip().upper()
+        if order_type != "MARKET":
+            raise ValueError(f"only MARKET orders are supported on /place_order: {self.order_type}")
+        if self.is_futures:
+            raise ValueError("is_futures must be False for Spot single-order placement")
+        if (
+            not isinstance(self.quantity, Decimal)
+            or not self.quantity.is_finite()
+            or self.quantity <= 0
+        ):
+            raise ValueError("quantity must be a finite positive Decimal")
+        if (
+            not isinstance(self.reference_price, Decimal)
+            or not self.reference_price.is_finite()
+            or self.reference_price <= 0
+        ):
+            raise ValueError("reference_price must be a finite positive Decimal")
+
+        payload: dict[str, Any] = {
+            "client_order_id": cid,
+            "symbol": symbol,
+            "side": side,
+            "type": order_type,
+            "quantity": str(self.quantity),
+            "reference_price": str(self.reference_price),
+            "is_futures": False,
+        }
+        if self.metadata is not None:
+            payload["metadata"] = dict(self.metadata)
+        return payload
+
+
+@dataclass(frozen=True)
+class SingleOrderPlacementResult:
+    order_id: int
+    client_order_id: str
+    symbol: str
+    side: str
+    order_type: str
+    status: str
+    quantity: Decimal
+    executed_qty: Decimal
+    average_fill_price: Decimal
+    transact_time: datetime
+    idempotent_replay: bool
+
+
+@dataclass(frozen=True)
+class SpotPortfolioAsset:
+    asset: str
+    free: Decimal
+    locked: Decimal
+    total: Decimal
+    usdt_mark: Decimal | None
+    usd_value: Decimal | None
+
+
+@dataclass(frozen=True)
+class SpotPortfolioSnapshot:
+    execution_env: str
+    observed_at: datetime
+    can_trade: bool
+    balances: tuple[SpotPortfolioAsset, ...]
+    unpriced_assets: tuple[str, ...]
+    total_equity_usd: Decimal
+    available_usdt: Decimal
+
+
+_TERMINAL_SINGLE_ORDER_STATUSES = frozenset({"FILLED", "CANCELED", "EXPIRED"})
+
+
+def _parse_single_order_placement(
+    payload: dict[str, Any],
+    *,
+    expected_symbol: str,
+    expected_client_order_id: str,
+    expected_side: str,
+    expected_order_type: str,
+    requested_quantity: Decimal,
+) -> SingleOrderPlacementResult:
+    raw_order_id = payload.get("order_id")
+    if isinstance(raw_order_id, bool) or not isinstance(raw_order_id, int) or raw_order_id <= 0:
+        raise RouterProtocolError("Router placement response has invalid order_id")
+
+    client_order_id = _require_non_empty_string(payload, "client_order_id")
+    if client_order_id != expected_client_order_id:
+        raise RouterProtocolError(
+            f"Router placement response client_order_id mismatch: {client_order_id} != {expected_client_order_id}"
+        )
+
+    symbol = _require_non_empty_string(payload, "symbol").upper()
+    if symbol != expected_symbol.upper():
+        raise RouterProtocolError(
+            f"Router placement response symbol mismatch: {symbol} != {expected_symbol.upper()}"
+        )
+
+    side = _require_non_empty_string(payload, "side").upper()
+    if side != expected_side.upper():
+        raise RouterProtocolError(
+            f"Router placement response side mismatch: {side} != {expected_side.upper()}"
+        )
+
+    order_type = _require_non_empty_string(payload, "order_type").upper()
+    if order_type != expected_order_type.upper():
+        raise RouterProtocolError(
+            f"Router placement response order_type mismatch: {order_type} != {expected_order_type.upper()}"
+        )
+
+    status = _require_non_empty_string(payload, "status").upper()
+    if status not in _TERMINAL_SINGLE_ORDER_STATUSES:
+        raise RouterProtocolError(
+            f"Router placement response status must be terminal Spot MARKET status, got {status}"
+        )
+
+    quantity = _parse_finite_decimal(payload.get("quantity"), "quantity")
+    if quantity <= 0 or quantity > requested_quantity:
+        raise RouterProtocolError(
+            f"Router placement response quantity {quantity} out of bounds (0, {requested_quantity}]"
+        )
+
+    executed_qty = _parse_finite_decimal(payload.get("executed_qty"), "executed_qty")
+    if executed_qty < 0 or executed_qty > quantity:
+        raise RouterProtocolError(
+            f"Router placement response executed_qty {executed_qty} out of bounds [0, {quantity}]"
+        )
+
+    if status == "FILLED" and (executed_qty <= 0 or executed_qty != quantity):
+        raise RouterProtocolError(
+            f"Router placement response FILLED order has inconsistent executed_qty={executed_qty} vs quantity={quantity}"
+        )
+
+    avg_fill_price = _parse_finite_decimal(payload.get("average_fill_price"), "average_fill_price")
+    if executed_qty > 0 and avg_fill_price <= 0:
+        raise RouterProtocolError(
+            "Router placement response average_fill_price must be positive when executed_qty > 0"
+        )
+    if avg_fill_price < 0:
+        raise RouterProtocolError(
+            "Router placement response average_fill_price must be non-negative"
+        )
+
+    transact_time = _parse_tz_aware_datetime(payload.get("transact_time"), "transact_time")
+
+    idempotent_replay = payload.get("idempotent_replay")
+    if not isinstance(idempotent_replay, bool):
+        raise RouterProtocolError("Router placement response has invalid idempotent_replay")
+
+    return SingleOrderPlacementResult(
+        order_id=raw_order_id,
+        client_order_id=client_order_id,
+        symbol=symbol,
+        side=side,
+        order_type=order_type,
+        status=status,
+        quantity=quantity,
+        executed_qty=executed_qty,
+        average_fill_price=avg_fill_price,
+        transact_time=transact_time,
+        idempotent_replay=idempotent_replay,
+    )
+
+
+def _parse_spot_portfolio(payload: dict[str, Any]) -> SpotPortfolioSnapshot:
+    execution_env = _require_non_empty_string(payload, "execution_env")
+    observed_at = _parse_tz_aware_datetime(payload.get("observed_at"), "observed_at")
+    can_trade = payload.get("can_trade")
+    if not isinstance(can_trade, bool):
+        raise RouterProtocolError("Router spot portfolio response has invalid can_trade")
+
+    raw_balances = payload.get("balances")
+    if not isinstance(raw_balances, list):
+        raise RouterProtocolError("Router spot portfolio response missing balances list")
+    balances: list[SpotPortfolioAsset] = []
+    seen_assets: set[str] = set()
+    computed_unpriced: set[str] = set()
+    computed_equity = Decimal(0)
+    usdt_free = Decimal(0)
+    for item in raw_balances:
+        if not isinstance(item, dict):
+            raise RouterProtocolError("Router spot portfolio balance entry must be an object")
+        asset = _require_non_empty_string(item, "asset").upper()
+        if asset in seen_assets:
+            raise RouterProtocolError(f"Router spot portfolio contains duplicate asset {asset}")
+        seen_assets.add(asset)
+
+        free = _parse_finite_decimal(item.get("free"), f"balances[{asset}].free")
+        locked = _parse_finite_decimal(item.get("locked"), f"balances[{asset}].locked")
+        total = _parse_finite_decimal(item.get("total"), f"balances[{asset}].total")
+        if free < 0 or locked < 0 or total < 0:
+            raise RouterProtocolError(
+                f"Router spot portfolio balance for {asset} must be non-negative"
+            )
+        if free + locked != total:
+            raise RouterProtocolError(
+                f"Router spot portfolio balance for {asset} inconsistent: {free} + {locked} != {total}"
+            )
+
+        raw_mark = item.get("usdt_mark")
+        raw_usd = item.get("usd_value")
+        if (raw_mark is None) != (raw_usd is None):
+            raise RouterProtocolError(
+                f"Router spot portfolio valuation for {asset} must provide both usdt_mark and usd_value or neither"
+            )
+
+        usdt_mark: Decimal | None = None
+        usd_value: Decimal | None = None
+        if raw_mark is not None:
+            usdt_mark = _parse_finite_decimal(raw_mark, f"balances[{asset}].usdt_mark")
+            if usdt_mark <= 0:
+                raise RouterProtocolError(
+                    f"Router spot portfolio usdt_mark for {asset} must be positive"
+                )
+            usd_value = _parse_finite_decimal(raw_usd, f"balances[{asset}].usd_value")
+            if usd_value < 0:
+                raise RouterProtocolError(
+                    f"Router spot portfolio usd_value for {asset} must be non-negative"
+                )
+            if total * usdt_mark != usd_value:
+                raise RouterProtocolError(
+                    f"Router spot portfolio usd_value mismatch for {asset}: {total} * {usdt_mark} != {usd_value}"
+                )
+            computed_equity += usd_value
+        else:
+            computed_unpriced.add(asset)
+
+        if asset == "USDT":
+            if usdt_mark != Decimal("1"):
+                raise RouterProtocolError(
+                    f"Router spot portfolio USDT balance must have usdt_mark == 1 (got {usdt_mark})"
+                )
+            usdt_free = free
+
+        balances.append(
+            SpotPortfolioAsset(
+                asset=asset,
+                free=free,
+                locked=locked,
+                total=total,
+                usdt_mark=usdt_mark,
+                usd_value=usd_value,
+            )
+        )
+
+    raw_unpriced = payload.get("unpriced_assets")
+    if not isinstance(raw_unpriced, list) or not all(
+        isinstance(a, str) and a.strip() for a in raw_unpriced
+    ):
+        raise RouterProtocolError("Router spot portfolio response has invalid unpriced_assets")
+    unpriced_list = [a.strip().upper() for a in raw_unpriced]
+    if len(unpriced_list) != len(set(unpriced_list)):
+        raise RouterProtocolError("Router spot portfolio unpriced_assets contains duplicates")
+    if set(unpriced_list) != computed_unpriced:
+        raise RouterProtocolError(
+            "Router spot portfolio unpriced_assets does not match balances missing valuation"
+        )
+    unpriced_assets = tuple(unpriced_list)
+
+    total_equity_usd = _parse_finite_decimal(payload.get("total_equity_usd"), "total_equity_usd")
+    available_usdt = _parse_finite_decimal(payload.get("available_usdt"), "available_usdt")
+    if total_equity_usd < 0 or available_usdt < 0:
+        raise RouterProtocolError("Router spot portfolio equity/cash must be non-negative")
+    if available_usdt != usdt_free:
+        raise RouterProtocolError(
+            f"Router spot portfolio available_usdt {available_usdt} != USDT free balance {usdt_free}"
+        )
+    if total_equity_usd != computed_equity:
+        raise RouterProtocolError(
+            f"Router spot portfolio total_equity_usd {total_equity_usd} != sum of priced balances {computed_equity}"
+        )
+
+    return SpotPortfolioSnapshot(
+        execution_env=execution_env,
+        observed_at=observed_at,
+        can_trade=can_trade,
+        balances=tuple(balances),
+        unpriced_assets=unpriced_assets,
+        total_equity_usd=total_equity_usd,
+        available_usdt=available_usdt,
     )
 
 
@@ -377,8 +707,42 @@ class RouterHTTPClient:
     # Order Management
     # ============================================================================
 
-    async def place_order(self, decision: TradingDecision) -> dict[str, Any]:
-        """Place a trading order based on decision"""
+    @overload
+    async def place_order(self, decision: PlaceSpotOrderRequest) -> SingleOrderPlacementResult: ...
+
+    @overload
+    async def place_order(self, decision: TradingDecision) -> dict[str, Any]: ...
+
+    async def place_order(
+        self,
+        decision: PlaceSpotOrderRequest | TradingDecision,
+    ) -> SingleOrderPlacementResult | dict[str, Any]:
+        """Place a trading order based on decision or single Spot MARKET request."""
+        if isinstance(decision, PlaceSpotOrderRequest):
+            payload = decision.to_payload()
+            response = await self._make_request(
+                "POST",
+                "/place_order",
+                data=payload,
+                retry_transport=False,
+            )
+            placement_result = _parse_single_order_placement(
+                response,
+                expected_symbol=payload["symbol"],
+                expected_client_order_id=payload["client_order_id"],
+                expected_side=payload["side"],
+                expected_order_type=payload["type"],
+                requested_quantity=decision.quantity,
+            )
+            logger.info(
+                "Placed single spot order for %s (%s): order_id=%s status=%s replay=%s",
+                placement_result.symbol,
+                placement_result.client_order_id,
+                placement_result.order_id,
+                placement_result.status,
+                placement_result.idempotent_replay,
+            )
+            return placement_result
         try:
             client_order_id = generate_client_order_id(decision.decision_id, "entry")
 
@@ -459,6 +823,11 @@ class RouterHTTPClient:
             ts = datetime.now(UTC)
 
         return equity, ts
+
+    async def get_spot_portfolio(self) -> SpotPortfolioSnapshot:
+        """Fetch fresh Spot portfolio snapshot from router GET /internal/spot-portfolio."""
+        payload = await self._make_request("GET", "/internal/spot-portfolio")
+        return _parse_spot_portfolio(payload)
 
     async def cancel_order(self, order_id: str) -> bool:
         """Cancel an order"""

@@ -68,6 +68,25 @@ func (store *PostgresOutboxStore) Enqueue(ctx context.Context, update *OrderUpda
 	if store == nil || store.pool == nil {
 		return fmt.Errorf("outbox store is unavailable")
 	}
+	tx, err := store.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin outbox enqueue: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if err := store.EnqueueTx(ctx, tx, update); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit outbox event: %w", err)
+	}
+	return nil
+}
+
+// EnqueueTx durably enqueues an order update inside the caller's PostgreSQL transaction.
+func (store *PostgresOutboxStore) EnqueueTx(ctx context.Context, tx pgx.Tx, update *OrderUpdate) error {
+	if tx == nil {
+		return fmt.Errorf("outbox transaction is required")
+	}
 	if update == nil || update.ClientOrderID == "" {
 		return fmt.Errorf("order update and client_order_id are required")
 	}
@@ -86,11 +105,6 @@ func (store *PostgresOutboxStore) Enqueue(ctx context.Context, update *OrderUpda
 	eventKeyDigest := sha256.Sum256(semanticPayload)
 	eventKeyHash := hex.EncodeToString(eventKeyDigest[:])
 	eventID := uuid.New()
-	tx, err := store.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin outbox enqueue: %w", err)
-	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, aggregateID); err != nil {
 		return fmt.Errorf("lock outbox aggregate: %w", err)
 	}
@@ -129,9 +143,6 @@ func (store *PostgresOutboxStore) Enqueue(ctx context.Context, update *OrderUpda
 	`, eventID, aggregateID, sequence, payload, hex.EncodeToString(digest[:]), eventKeyHash)
 	if err != nil {
 		return fmt.Errorf("insert outbox event: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit outbox event: %w", err)
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/shopspring/decimal"
 
+	"router/internal/execution"
 	"router/internal/orders"
 	"router/internal/storage"
 )
@@ -59,6 +61,139 @@ func (p *PostgresIntentPersister) PersistBracketIntent(
 		}
 		return nil
 	})
+}
+
+// PostgresSingleOrderCompleter commits orders + fills + positions + reservation completion + outbox
+// in a single atomic PostgreSQL transaction.
+type PostgresSingleOrderCompleter struct {
+	pool          *pgxpool.Pool
+	orders        *storage.OrderRepo
+	spotProcessor *execution.SpotTradeProcessor
+	singleOrders  *storage.SingleOrderRepo
+	outbox        *orders.PostgresOutboxStore
+	logger        zerolog.Logger
+}
+
+func NewPostgresSingleOrderCompleter(
+	pool *pgxpool.Pool,
+	orderRepo *storage.OrderRepo,
+	spotProcessor *execution.SpotTradeProcessor,
+	singleOrderRepo *storage.SingleOrderRepo,
+	outbox *orders.PostgresOutboxStore,
+	logger zerolog.Logger,
+) *PostgresSingleOrderCompleter {
+	return &PostgresSingleOrderCompleter{
+		pool:          pool,
+		orders:        orderRepo,
+		spotProcessor: spotProcessor,
+		singleOrders:  singleOrderRepo,
+		outbox:        outbox,
+		logger:        logger,
+	}
+}
+
+func (c *PostgresSingleOrderCompleter) CompleteSingleOrder(
+	ctx context.Context,
+	params orders.CompleteSingleOrderParams,
+) (json.RawMessage, error) {
+	if c == nil || c.pool == nil || c.orders == nil || c.spotProcessor == nil || c.singleOrders == nil || c.outbox == nil {
+		return nil, fmt.Errorf("single-order completer dependencies are incomplete")
+	}
+
+	prov := extractProvenance(params.Request.Metadata)
+	expectedPrice := prov.expectedPrice
+	if expectedPrice.IsZero() {
+		expectedPrice = params.Request.ReferencePrice
+	}
+
+	intent := storage.OrderIntent{
+		Venue:          "SPOT",
+		Symbol:         params.Request.Symbol,
+		ClientOrderID:  params.Request.ClientOrderID,
+		Side:           params.Request.Side,
+		Type:           "MARKET",
+		TimeInForce:    "GTC",
+		Quantity:       params.RoundedQuantity,
+		Price:          decimal.Zero,
+		StopPrice:      decimal.Zero,
+		ReduceOnly:     false,
+		ClosePosition:  false,
+		RequestedPrice: params.Request.ReferencePrice,
+		SignalID:       prov.signalID,
+		Timeframe:      prov.timeframe,
+		Zone:           prov.zone,
+		DecisionID:     params.DecisionID,
+		DecisionTs:     prov.decisionTs,
+		ExpectedPrice:  expectedPrice,
+	}
+
+	var canonicalPayload json.RawMessage
+	err := storage.RunInTx(ctx, c.pool, func(tx pgx.Tx) error {
+		locked, err := c.singleOrders.GetForUpdateTx(ctx, tx, params.ReservationID)
+		if err != nil {
+			return fmt.Errorf("lock single order reservation: %w", err)
+		}
+		if locked.State == storage.SingleOrderStateCompleted {
+			if locked.ExchangeOrderID == nil || *locked.ExchangeOrderID != params.Response.OrderID {
+				return fmt.Errorf(
+					"completed reservation %s exchange_order_id mismatch: stored=%v incoming=%d",
+					params.ReservationID, locked.ExchangeOrderID, params.Response.OrderID,
+				)
+			}
+			if len(locked.ResponsePayload) == 0 {
+				return fmt.Errorf("completed reservation %s missing stored response_payload", params.ReservationID)
+			}
+			// Already completed idempotently by a concurrent worker; return the stored
+			// immutable response payload without overwriting ledger or outbox.
+			canonicalPayload = append(json.RawMessage(nil), locked.ResponsePayload...)
+			return nil
+		}
+
+		// Guard against clobbering an existing incompatible orders row (e.g. from bracket path).
+		existingOrd, ordFound, err := c.orders.GetSummaryByClientOrderID(ctx, tx, "SPOT", params.Request.ClientOrderID)
+		if err != nil {
+			return fmt.Errorf("check existing order identity: %w", err)
+		}
+		if ordFound && existingOrd != nil {
+			if existingOrd.Symbol != params.Request.Symbol ||
+				existingOrd.Side != params.Request.Side ||
+				existingOrd.Type != "MARKET" ||
+				!existingOrd.Quantity.Equal(params.RoundedQuantity) {
+				return fmt.Errorf(
+					"existing order identity mismatch for %s: stored=(%s,%s,%s,%s) incoming=(%s,%s,MARKET,%s)",
+					params.Request.ClientOrderID,
+					existingOrd.Symbol, existingOrd.Side, existingOrd.Type, existingOrd.Quantity,
+					params.Request.Symbol, params.Request.Side, params.RoundedQuantity,
+				)
+			}
+		}
+
+		if _, err := c.orders.UpsertOrderIntent(ctx, tx, intent); err != nil {
+			return fmt.Errorf("upsert single order intent: %w", err)
+		}
+		if err := c.spotProcessor.PersistSpotExecutionTx(ctx, tx, params.Snapshot); err != nil {
+			return fmt.Errorf("persist spot execution: %w", err)
+		}
+		if err := c.singleOrders.MarkCompletedTx(
+			ctx,
+			tx,
+			params.ReservationID,
+			params.Response.OrderID,
+			params.ObservedAt,
+			params.ResponsePayload,
+		); err != nil {
+			return fmt.Errorf("mark single order reservation completed: %w", err)
+		}
+		if err := c.outbox.EnqueueTx(ctx, tx, &params.OrderUpdate); err != nil {
+			return fmt.Errorf("enqueue single order update: %w", err)
+		}
+		canonicalPayload = append(json.RawMessage(nil), params.ResponsePayload...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return canonicalPayload, nil
 }
 
 func buildBracketOrderIntents(

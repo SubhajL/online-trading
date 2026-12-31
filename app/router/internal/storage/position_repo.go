@@ -66,6 +66,20 @@ func NewPositionRepo() *PositionRepo {
 	return &PositionRepo{}
 }
 
+func (r *PositionRepo) LockSymbolTx(ctx context.Context, tx pgx.Tx, venue, symbol string) error {
+	if venue == "" {
+		return fmt.Errorf("venue is required")
+	}
+	if symbol == "" {
+		return fmt.Errorf("symbol is required")
+	}
+	lockKey := venue + ":" + symbol
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, lockKey); err != nil {
+		return fmt.Errorf("lock position symbol %s: %w", lockKey, err)
+	}
+	return nil
+}
+
 func (r *PositionRepo) GetActive(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -140,7 +154,10 @@ func (r *PositionRepo) UpsertActive(ctx context.Context, tx pgx.Tx, upsert Activ
 		return fmt.Errorf("current_price must be positive")
 	}
 
-	unrealizedPnL := _unrealizedPnL(upsert.Side, upsert.EntryPrice, upsert.CurrentPrice, upsert.Size)
+	size := upsert.Size.Round(8)
+	entryPrice := upsert.EntryPrice.Round(8)
+	currentPrice := upsert.CurrentPrice.Round(8)
+	unrealizedPnL := _unrealizedPnL(upsert.Side, entryPrice, currentPrice, size).Round(8)
 
 	// Use INSERT ... ON CONFLICT for atomic upsert (concurrency-safe).
 	// The partial unique index uq_positions_active on (venue, symbol) WHERE is_active = TRUE
@@ -173,9 +190,9 @@ func (r *PositionRepo) UpsertActive(ctx context.Context, tx pgx.Tx, upsert Activ
 		upsert.Venue,
 		upsert.Symbol,
 		upsert.Side,
-		upsert.Size,
-		upsert.EntryPrice,
-		upsert.CurrentPrice,
+		size,
+		entryPrice,
+		currentPrice,
 		unrealizedPnL,
 		upsert.RealizedPnL,
 		upsert.OpenedAt,

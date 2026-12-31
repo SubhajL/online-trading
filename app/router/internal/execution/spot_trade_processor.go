@@ -47,11 +47,19 @@ func (p *SpotTradeProcessor) PersistSpotExecution(
 	snapshot orders.SpotExecutionSnapshot,
 ) error {
 	return storage.RunInTx(ctx, p.pool, func(tx pgx.Tx) error {
-		return p.persistSpotExecutionTx(ctx, tx, snapshot)
+		return p.PersistSpotExecutionTx(ctx, tx, snapshot)
 	})
 }
 
 func (p *SpotTradeProcessor) persistSpotExecutionTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	snapshot orders.SpotExecutionSnapshot,
+) error {
+	return p.PersistSpotExecutionTx(ctx, tx, snapshot)
+}
+
+func (p *SpotTradeProcessor) PersistSpotExecutionTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	snapshot orders.SpotExecutionSnapshot,
@@ -135,6 +143,35 @@ func (p *SpotTradeProcessor) persistSpotExecutionTx(
 			return err
 		}
 		if !inserted {
+			var (
+				existingCID        string
+				existingSide       string
+				existingPrice      decimal.Decimal
+				existingQty        decimal.Decimal
+				existingCommission decimal.Decimal
+			)
+			if qErr := tx.QueryRow(
+				ctx,
+				`SELECT client_order_id, side, price, quantity, commission
+				   FROM fills
+				  WHERE venue = 'SPOT' AND symbol = $1 AND trade_id = $2`,
+				snapshot.Symbol,
+				trade.TradeID,
+			).Scan(&existingCID, &existingSide, &existingPrice, &existingQty, &existingCommission); qErr != nil {
+				return fmt.Errorf("verify duplicate fill %d: %w", trade.TradeID, qErr)
+			}
+			if existingCID != snapshot.ClientOrderID ||
+				existingSide != snapshot.Side ||
+				!existingPrice.Equal(trade.Price) ||
+				!existingQty.Equal(trade.Quantity) ||
+				!existingCommission.Equal(trade.Commission) {
+				return fmt.Errorf(
+					"conflicting fill for trade_id %d: existing=(%s,%s,%s,%s,%s) incoming=(%s,%s,%s,%s,%s)",
+					trade.TradeID,
+					existingCID, existingSide, existingPrice, existingQty, existingCommission,
+					snapshot.ClientOrderID, snapshot.Side, trade.Price, trade.Quantity, trade.Commission,
+				)
+			}
 			continue
 		}
 
@@ -147,7 +184,7 @@ func (p *SpotTradeProcessor) persistSpotExecutionTx(
 	}
 
 	orderRec, _, err = p.orders.ApplyFillUpdate(ctx, tx, "SPOT", snapshot.ClientOrderID, storage.OrderFillUpdate{
-		Status:           snapshot.Status,
+		Status:           storage.NormalizeOrderStatusForDB(snapshot.Status),
 		FilledQuantity:   snapshot.ExecutedQty,
 		AverageFillPrice: averageFillPrice,
 		ExchangeOrderID:  exchangeOrderID,
@@ -162,6 +199,10 @@ func (p *SpotTradeProcessor) persistSpotExecutionTx(
 
 	if len(insertedTrades) == 0 {
 		return nil
+	}
+
+	if err := p.positions.LockSymbolTx(ctx, tx, "SPOT", snapshot.Symbol); err != nil {
+		return err
 	}
 
 	active, activeFound, err := p.positions.GetActive(ctx, tx, "SPOT", snapshot.Symbol)

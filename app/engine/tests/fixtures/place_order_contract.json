@@ -1,0 +1,77 @@
+{
+  "place_order_request": {
+    "client_order_id": "t2-20260401-BTCUSDT-B",
+    "symbol": "BTCUSDT",
+    "side": "BUY",
+    "type": "MARKET",
+    "quantity": "0.15",
+    "reference_price": "65000.00",
+    "is_futures": false,
+    "metadata": {
+      "decision_id": "11111111-2222-5333-8444-555555555555",
+      "strategy": "track2"
+    }
+  },
+  "place_order_response": {
+    "order_id": 987654321,
+    "client_order_id": "t2-20260401-BTCUSDT-B",
+    "symbol": "BTCUSDT",
+    "side": "BUY",
+    "order_type": "MARKET",
+    "status": "FILLED",
+    "quantity": "0.15",
+    "executed_qty": "0.15",
+    "average_fill_price": "65010.25",
+    "transact_time": "2026-04-01T00:00:05Z",
+    "idempotent_replay": false
+  },
+  "place_order_replay_response": {
+    "order_id": 987654321,
+    "client_order_id": "t2-20260401-BTCUSDT-B",
+    "symbol": "BTCUSDT",
+    "side": "BUY",
+    "order_type": "MARKET",
+    "status": "FILLED",
+    "quantity": "0.15",
+    "executed_qty": "0.15",
+    "average_fill_price": "65010.25",
+    "transact_time": "2026-04-01T00:00:05Z",
+    "idempotent_replay": true
+  },
+  "spot_portfolio_response": {
+    "execution_env": "mainnet",
+    "observed_at": "2026-04-01T00:00:02Z",
+    "can_trade": true,
+    "balances": [
+      {
+        "asset": "BTC",
+        "free": "0.5",
+        "locked": "0.1",
+        "total": "0.6",
+        "usdt_mark": "65000",
+        "usd_value": "39000"
+      },
+      {
+        "asset": "USDT",
+        "free": "12000.5",
+        "locked": "500",
+        "total": "12500.5",
+        "usdt_mark": "1",
+        "usd_value": "12500.5"
+      },
+      {
+        "asset": "XYZ",
+        "free": "10",
+        "locked": "0",
+        "total": "10",
+        "usdt_mark": null,
+        "usd_value": null
+      }
+    ],
+    "unpriced_assets": [
+      "XYZ"
+    ],
+    "total_equity_usd": "51500.5",
+    "available_usdt": "12000.5"
+  }
+}

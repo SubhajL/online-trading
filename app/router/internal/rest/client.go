@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -17,6 +18,31 @@ import (
 
 	"router/internal/auth"
 )
+
+// sanitizeTransportError strips query strings (which contain HMAC signatures and
+// signed parameters) from *url.Error before surfacing transport failures.
+func sanitizeTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := urlErr.URL
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			safeURL = parsed.String()
+		} else if idx := strings.IndexByte(safeURL, '?'); idx >= 0 {
+			safeURL = safeURL[:idx]
+		}
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: safeURL,
+			Err: urlErr.Err,
+		}
+	}
+	return err
+}
 
 // Client represents a REST client for Binance API
 type Client struct {
@@ -76,6 +102,9 @@ func NewClient(baseURL string, signer *auth.Signer, opts ...Option) *Client {
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		signer:      signer,
 		rateLimiter: NewRateLimiter(10, 5), // Default: 10 req/sec, burst 5
@@ -249,30 +278,39 @@ func (c *Client) PlaceOrder(ctx context.Context, req *OrderRequest) (*OrderRespo
 	params.Set("type", req.Type)
 	params.Set("quantity", req.Quantity.String())
 
-	if !req.Price.IsZero() {
-		params.Set("price", req.Price.String())
-	}
-	if !req.StopPrice.IsZero() {
-		params.Set("stopPrice", req.StopPrice.String())
-	}
-	if req.TimeInForce != "" {
-		params.Set("timeInForce", req.TimeInForce)
+	if req.Type != "MARKET" {
+		if !req.Price.IsZero() {
+			params.Set("price", req.Price.String())
+		}
+		if !req.StopPrice.IsZero() {
+			params.Set("stopPrice", req.StopPrice.String())
+		}
+		if req.TimeInForce != "" {
+			params.Set("timeInForce", req.TimeInForce)
+		}
 	}
 	if req.NewClientOrderID != "" {
 		params.Set("newClientOrderId", req.NewClientOrderID)
+	}
+	if req.NewOrderRespType != "" {
+		params.Set("newOrderRespType", req.NewOrderRespType)
 	}
 	if req.RecvWindow > 0 {
 		params.Set("recvWindow", strconv.FormatInt(req.RecvWindow, 10))
 	}
 
-	body, err := c.doRequest(ctx, "POST", "/api/v3/order", params, true)
+	allowRetry := req.Type != "MARKET"
+	body, err := c.doRequestWithRetry(ctx, "POST", "/api/v3/order", params, true, allowRetry)
 	if err != nil {
 		return nil, ErrorWithContext(err, "PlaceOrder")
 	}
 
 	var orderResp OrderResponse
 	if err := json.Unmarshal(body, &orderResp); err != nil {
-		return nil, ErrorWithContext(err, "PlaceOrder")
+		return nil, ErrorWithContext(
+			fmt.Errorf("%w: decode response: %v", ErrAmbiguousSubmit, err),
+			"PlaceOrder",
+		)
 	}
 
 	return &orderResp, nil
@@ -726,9 +764,17 @@ func (c *Client) GetFuturesAccount(ctx context.Context) (*FuturesAccountResponse
 
 // doRequest handles request execution with retries and rate limiting
 func (c *Client) doRequest(ctx context.Context, method, path string, params url.Values, signed bool) ([]byte, error) {
-	var lastErr error
+	return c.doRequestWithRetry(ctx, method, path, params, signed, true)
+}
 
-	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+func (c *Client) doRequestWithRetry(ctx context.Context, method, path string, params url.Values, signed, allowRetry bool) ([]byte, error) {
+	var lastErr error
+	maxAttempts := c.maxRetries
+	if !allowRetry {
+		maxAttempts = 0
+	}
+
+	for attempt := 0; attempt <= maxAttempts; attempt++ {
 		// Wait for rate limiter
 		if c.rateLimiter != nil {
 			if err := c.rateLimiter.Wait(ctx); err != nil {
@@ -764,7 +810,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, params url.
 		// Create request
 		req, err := http.NewRequestWithContext(ctx, method, requestURL, body)
 		if err != nil {
-			return nil, fmt.Errorf("failed to create request: %w", err)
+			return nil, fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
 		}
 
 		// Set headers
@@ -775,18 +821,19 @@ func (c *Client) doRequest(ctx context.Context, method, path string, params url.
 		// Execute request
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			safeErr := sanitizeTransportError(err)
+			lastErr = safeErr
 			// A POST that failed mid-flight may already have executed on the
 			// exchange; blind re-POSTing can double-execute an order. Surface
 			// the ambiguity so callers resolve via order lookup instead.
 			if method == http.MethodPost {
-				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, err)
+				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, safeErr)
 			}
-			if attempt < c.maxRetries && isNetworkError(err) {
+			if attempt < maxAttempts && isNetworkError(safeErr) {
 				c.waitForRetry(attempt)
 				continue
 			}
-			return nil, err
+			return nil, safeErr
 		}
 
 		// Read response body. A read/close failure after Do succeeded is the
@@ -794,26 +841,28 @@ func (c *Client) doRequest(ctx context.Context, method, path string, params url.
 		respBody, readErr := io.ReadAll(resp.Body)
 		closeErr := resp.Body.Close()
 		if readErr != nil {
-			lastErr = readErr
+			safeErr := sanitizeTransportError(readErr)
+			lastErr = safeErr
 			if method == http.MethodPost {
-				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, readErr)
+				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, safeErr)
 			}
-			if attempt < c.maxRetries {
+			if attempt < maxAttempts {
 				c.waitForRetry(attempt)
 				continue
 			}
-			return nil, readErr
+			return nil, safeErr
 		}
 		if closeErr != nil {
-			lastErr = closeErr
+			safeErr := sanitizeTransportError(closeErr)
+			lastErr = safeErr
 			if method == http.MethodPost {
-				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, closeErr)
+				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, safeErr)
 			}
-			if attempt < c.maxRetries {
+			if attempt < maxAttempts {
 				c.waitForRetry(attempt)
 				continue
 			}
-			return nil, closeErr
+			return nil, safeErr
 		}
 
 		// Check for success
@@ -826,12 +875,15 @@ func (c *Client) doRequest(ctx context.Context, method, path string, params url.
 		apiErr := ParseAPIError(resp)
 		lastErr = apiErr
 
-		// Retry if error is retryable. Server errors on a POST are ambiguous
-		// (the order may have executed before the 5xx) and must not re-POST.
-		if attempt < c.maxRetries && IsRetryableError(apiErr) {
-			if method == http.MethodPost && resp.StatusCode >= 500 {
-				return nil, fmt.Errorf("%w: %s %s: %v", ErrAmbiguousSubmit, method, path, apiErr)
-			}
+		// Server errors (5xx), unexpected redirects (3xx), or Binance -1006/-1007
+		// (execution status unknown) on a POST are ambiguous regardless of retry
+		// configuration and must never blindly re-POST.
+		if method == http.MethodPost && (resp.StatusCode >= 500 || (resp.StatusCode >= 300 && resp.StatusCode < 400) || IsAmbiguousBinanceError(apiErr)) {
+			return nil, fmt.Errorf("%w: %s %s: %w", ErrAmbiguousSubmit, method, path, apiErr)
+		}
+
+		// Retry if error is retryable and retries are permitted for this request.
+		if attempt < maxAttempts && IsRetryableError(apiErr) {
 			c.waitForRetry(attempt)
 			continue
 		}
